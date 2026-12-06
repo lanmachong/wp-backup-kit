@@ -174,7 +174,12 @@ class WPBK_Updater
         if (!$has) {
             wp_send_json_error(['message' => '已是最新版本 v' . WPBK_VERSION]);
         }
+        // upgrader 家族依赖这些 include（download_url / WP_Filesystem 都在 file.php 里，缺了直接 500）
         require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        require_once ABSPATH . 'wp-admin/includes/misc.php';
+        require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        WP_Filesystem();
         $was_active = is_plugin_active(self::SLUG);
         $skin = new WP_Ajax_Upgrader_Skin();
         $upgrader = new Plugin_Upgrader($skin);
