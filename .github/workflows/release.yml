@@ -1,0 +1,28 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pack plugin zip
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          cd plugin
+          zip -r "../wp-backup-kit-${V}.zip" wp-backup-kit
+          cd ..
+          unzip -l "wp-backup-kit-${V}.zip" | head -8
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: wp-backup-kit-*.zip
+          generate_release_notes: true
