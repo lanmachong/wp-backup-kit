@@ -626,4 +626,23 @@
     if (!confirm('放弃这个未完成的任务并清理临时文件？已写的半成品包会被删除。')) return;
     post('wpbk_abort').always(function () { location.reload(); });
   });
+
+  // 检查 GitHub 更新（绕过缓存）
+  $('#wpbk-check-update').on('click', function () {
+    const btn = $(this).prop('disabled', true).text('检查中…');
+    post('wpbk_check_update').always(function () { btn.prop('disabled', false).text('检查更新'); })
+      .done(function (res) {
+        const d = res.data || {};
+        if (!res.success || !d.api_ok) {
+          $('#wpbk-update-note').html('<span class="wpbk-err">连不上 GitHub 或没有可用的 Release，稍后再试</span>');
+          return;
+        }
+        $('#wpbk-update-note').html(d.has_update
+          ? '新版本 <b>v' + d.latest + '</b> 可用，去 <a href="' + (WPBK.admin || '') + 'plugins.php">插件页</a> 一键更新（当前 v' + d.installed + '）'
+          : '已是最新版本 v' + d.installed);
+      })
+      .fail(function () {
+        $('#wpbk-update-note').html('<span class="wpbk-err">请求失败</span>');
+      });
+  });
 })(jQuery);

@@ -3,7 +3,7 @@
  * Plugin Name: WP 备份工具箱
  * Plugin URI:  https://github.com/
  * Description: 体积小、速度快、引用不断链的 WordPress 备份工具。三种模式：完整备份 / 精简备份 / 克隆包。
- * Version:     0.1.16
+ * Version:     0.1.17
  * Author:      懒码虫
  * License:     GPL-2.0-or-later
  * Text Domain: wp-backup-kit
@@ -13,7 +13,7 @@
 
 defined('ABSPATH') || exit;
 
-define('WPBK_VERSION', '0.1.16');
+define('WPBK_VERSION', '0.1.17');
 define('WPBK_FILE', __FILE__);
 define('WPBK_DIR', plugin_dir_path(__FILE__));
 define('WPBK_URL', plugin_dir_url(__FILE__));
@@ -28,6 +28,7 @@ require_once WPBK_DIR . 'includes/class-wpbk-job.php';
 require_once WPBK_DIR . 'includes/class-wpbk-restore.php';
 require_once WPBK_DIR . 'includes/class-wpbk-admin.php';
 require_once WPBK_DIR . 'includes/class-wpbk-cli.php';
+require_once WPBK_DIR . 'includes/class-wpbk-updater.php';
 
 register_activation_hook(__FILE__, ['WPBK_Util', 'on_activate']);
 register_deactivation_hook(__FILE__, function () {
@@ -40,6 +41,7 @@ add_action('wpbk_cleanup', function () {
 add_action('plugins_loaded', function () {
     if (is_admin()) {
         WPBK_Admin::init();
+        WPBK_Updater::init();
     }
     if (defined('WP_CLI') && WP_CLI) {
         WPBK_CLI::init();

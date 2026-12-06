@@ -48,10 +48,11 @@ class WPBK_Admin
             'ajax' => admin_url('admin-ajax.php'),
             'nonce' => wp_create_nonce('wpbk_ajax'),
             'post' => admin_url('admin-post.php'),
+            'admin' => admin_url(),
         ]);
     }
 
-    private static function guard()
+    public static function guard()
     {
         // 不用 check_ajax_referer 的 die('-1')：那样出错只知道「-1」，猜不出原因
         if (!check_ajax_referer('wpbk_ajax', 'nonce', false)) {
@@ -77,7 +78,10 @@ class WPBK_Admin
         $profiles = WPBK_Scanner::profiles();
         ?>
         <div class="wrap wpbk-wrap">
-            <h1>WP 备份工具箱 <span class="wpbk-ver">v<?php echo esc_html(WPBK_VERSION); ?></span></h1>
+            <h1>WP 备份工具箱 <span class="wpbk-ver">v<?php echo esc_html(WPBK_VERSION); ?></span>
+                <button class="button button-small" id="wpbk-check-update">检查更新</button>
+                <span id="wpbk-update-note" class="wpbk-hint"></span>
+            </h1>
             <p class="wpbk-sub">三种模式共用一套引擎：<b>完整备份</b>保母版，<b>精简备份</b>去可重建物，<b>克隆包</b>只留前端真正用到的图。</p>
 
             <h2 class="nav-tab-wrapper wpbk-tabs">

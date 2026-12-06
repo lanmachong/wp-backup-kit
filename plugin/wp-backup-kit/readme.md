@@ -103,6 +103,12 @@ wp-content/...     按模式选出的文件
 
 ## 更新记录
 
+**0.1.17**（GitHub 自动更新）
+
+- 仓库公开（github.com/lanmachong/wp-backup-kit）。插件每 12 小时读一次 GitHub latest release，有新版本时 WP 后台插件页出现「立即更新」，一键完成下载/替换/启用。
+- 面板标题栏有「检查更新」按钮，绕过缓存即时查询。
+- 更新源是 Release 附件 zip（CI 自动打包），与手动上传的包完全一致。
+
 **0.1.16**（上传结果改为 JSON 直判）
 
 - 上传接口对 XHR 请求返回 JSON：成功给出包名/体积，失败给出真实原因（超 upload_max_filesize、post_max_size、缺 manifest 等），前端不再靠跳转 URL 猜结果。

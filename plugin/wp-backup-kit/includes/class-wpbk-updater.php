@@ -1,0 +1,150 @@
+<?php
+/**
+ * GitHub Releases 自动更新
+ *
+ * 仓库公开（lanmachong/wp-backup-kit），发版 = 推 tag → CI 打 zip 挂 Release。
+ * 这里只是把 latest release 接进 WordPress 的更新体系：
+ * 后台插件页出现「立即更新」按钮，无需手动下载 zip。
+ */
+
+class WPBK_Updater
+{
+    const REPO = 'lanmachong/wp-backup-kit';
+    const SLUG = 'wp-backup-kit/wp-backup-kit.php';
+
+    public static function init()
+    {
+        add_filter('pre_set_site_transient_update_plugins', [__CLASS__, 'inject_update']);
+        add_filter('plugins_api', [__CLASS__, 'details'], 20, 3);
+        add_filter('upgrader_post_install', [__CLASS__, 'fix_destination'], 10, 3);
+        add_action('wp_ajax_wpbk_check_update', [__CLASS__, 'ajax_check']);
+    }
+
+    /**
+     * 取 GitHub 最新 Release。$force = true 绕过缓存（手动「检查更新」用）
+     */
+    public static function latest($force = false)
+    {
+        if (!$force) {
+            $c = get_transient('wpbk_gh_release');
+            if (is_array($c)) {
+                return $c;
+            }
+        }
+        $r = wp_remote_get('https://api.github.com/repos/' . self::REPO . '/releases/latest', [
+            'timeout' => 10,
+            'headers' => ['Accept' => 'application/vnd.github+json'],
+        ]);
+        if (is_wp_error($r) || wp_remote_retrieve_response_code($r) !== 200) {
+            return null;
+        }
+        $d = json_decode(wp_remote_retrieve_body($r), true);
+        if (!is_array($d) || empty($d['tag_name'])) {
+            return null;
+        }
+        $package = '';
+        foreach ((array) ($d['assets'] ?? []) as $a) {
+            if (preg_match('/^wp-backup-kit-[\d.]+\.zip$/', (string) ($a['name'] ?? ''))) {
+                $package = (string) $a['browser_download_url'];
+                break;
+            }
+        }
+        if ($package === '') {
+            return null; // Release 里没挂安装包，不提供更新
+        }
+        $c = [
+            'version' => ltrim((string) $d['tag_name'], 'v'),
+            'url' => (string) $d['html_url'],
+            'package' => $package,
+            'notes' => (string) ($d['body'] ?? ''),
+        ];
+        set_transient('wpbk_gh_release', $c, 12 * HOUR_IN_SECONDS);
+        return $c;
+    }
+
+    /** 是否有新版本；返回 [has_update, version] */
+    public static function compare($force = false)
+    {
+        $rel = self::latest($force);
+        if (!$rel) {
+            return [false, null, $rel];
+        }
+        $has = version_compare(WPBK_VERSION, $rel['version'], '<');
+        return [$has, $rel['version'], $rel];
+    }
+
+    /** 把更新塞进 WordPress 的插件更新 transient */
+    public static function inject_update($transient)
+    {
+        if (!is_object($transient)) {
+            return $transient;
+        }
+        [$has, $ver, $rel] = self::compare();
+        if (!$has || !$rel) {
+            return $transient;
+        }
+        $transient->response[self::SLUG] = (object) [
+            'slug' => 'wp-backup-kit',
+            'plugin' => self::SLUG,
+            'new_version' => $ver,
+            'url' => $rel['url'],
+            'package' => $rel['package'],
+            'requires_php' => '7.4',
+            'tested' => '6.8',
+        ];
+        return $transient;
+    }
+
+    /** 插件页「查看版本详细信息」弹窗 */
+    public static function details($false, $action, $args)
+    {
+        if ($action !== 'plugin_information' || ($args->slug ?? '') !== 'wp-backup-kit') {
+            return $false;
+        }
+        $rel = self::latest();
+        if (!$rel) {
+            return $false;
+        }
+        return (object) [
+            'name' => 'WP 备份工具箱',
+            'slug' => 'wp-backup-kit',
+            'version' => $rel['version'],
+            'download_link' => $rel['package'],
+            'homepage' => 'https://github.com/' . self::REPO,
+            'sections' => [
+                'description' => '三种模式（完整 / 精简 / 克隆）共用一套流式引擎，支持目录自选与一键恢复。',
+                'changelog' => '<pre>' . esc_html($rel['notes']) . '</pre>',
+            ],
+        ];
+    }
+
+    /** 安装目录对不上时纠正（GitHub zip 结构变化时的保险） */
+    public static function fix_destination($true, $hook_extra, $result)
+    {
+        if (($hook_extra['plugin'] ?? '') === self::SLUG
+            && !empty($result['destination'])
+            && basename($result['destination']) !== 'wp-backup-kit') {
+            $parent = dirname($result['destination']);
+            $new = $parent . '/wp-backup-kit';
+            if (!is_dir($new) && rename($result['destination'], $new)) {
+                $result['destination'] = $new;
+                $result['destination_name'] = 'wp-backup-kit';
+            }
+        }
+        return $true;
+    }
+
+    /** 面板「检查更新」按钮的接口 */
+    public static function ajax_check()
+    {
+        WPBK_Admin::guard();
+        [$has, $ver, $rel] = self::compare(true);
+        wp_send_json_success([
+            'installed' => WPBK_VERSION,
+            'latest' => $ver,
+            'has_update' => $has,
+            'package' => $rel['package'] ?? null,
+            'api_ok' => (bool) $ver,
+        ]);
+    }
+}
