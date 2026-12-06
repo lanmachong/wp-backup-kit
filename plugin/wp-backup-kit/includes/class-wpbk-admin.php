@@ -587,13 +587,21 @@ class WPBK_Admin
                 @unlink($p);
             }
         }
+        foreach ((glob($dir . '/.upload-*', GLOB_ONLYDIR) ?: []) as $d) {
+            if (@filemtime($d) < time() - DAY_IN_SECONDS) {
+                foreach ((glob($d . '/*') ?: []) as $f) {
+                    @unlink($f);
+                }
+                @rmdir($d);
+            }
+        }
         wp_send_json_success([
             'sid' => md5(get_current_user_id() . '|' . microtime(true) . '|' . wp_generate_password(16, false)),
-            'chunk' => 2097152, // 2MB/块：单块 POST 远低于各种上传限制
+            'chunk' => 4194304, // 4MB/块：单块 POST 远低于各种上传限制，前端 3 路并发
         ]);
     }
 
-    /** 追加一块：sid + seq + base64 数据 */
+    /** 写入一块：sid + seq + base64 数据。每块独立成文件，收尾时按序合并（支持并发） */
     public static function ajax_up_chunk()
     {
         self::guard();
@@ -601,19 +609,25 @@ class WPBK_Admin
         if (!preg_match('/^[a-f0-9]{32}$/', $sid)) {
             wp_send_json_error(['message' => '分块会话无效，请重新上传']);
         }
+        $seq = isset($_POST['seq']) ? (int) $_POST['seq'] : -1;
+        if ($seq < 0 || $seq > 100000) {
+            wp_send_json_error(['message' => '分块序号无效']);
+        }
         $data = base64_decode(wp_unslash((string) ($_POST['data'] ?? '')), true);
         if ($data === false || $data === '') {
             wp_send_json_error(['message' => '分块数据无效']);
         }
-        $path = WPBK_Util::ensure_backup_dir() . '/.upload-' . $sid . '.part';
-        if (@file_put_contents($path, $data, FILE_APPEND) === false) {
+        $cdir = WPBK_Util::ensure_backup_dir() . '/.upload-' . $sid;
+        if (!is_dir($cdir) && !@mkdir($cdir, 0755, true)) {
+            wp_send_json_error(['message' => '创建分块目录失败，检查 wp-content/uploads 是否可写']);
+        }
+        if (@file_put_contents(sprintf('%s/chunk-%06d.bin', $cdir, $seq), $data) === false) {
             wp_send_json_error(['message' => '分块写入失败，检查 wp-content/uploads 是否可写']);
         }
-        touch($path);
-        wp_send_json_success(['size' => (int) filesize($path)]);
+        wp_send_json_success(['seq' => $seq]);
     }
 
-    /** 收尾：part 改名成包、走统一入库校验；前端拿到与直传一致的返回 */
+    /** 收尾：按 seq 顺序合并分块 → 校验 manifest → 入库；前端拿到与直传一致的返回 */
     public static function ajax_up_done()
     {
         self::guard();
@@ -621,18 +635,47 @@ class WPBK_Admin
         if (!preg_match('/^[a-f0-9]{32}$/', $sid)) {
             wp_send_json_error(['message' => '分块会话无效，请重新上传']);
         }
-        $dir = WPBK_Util::ensure_backup_dir();
-        $part = $dir . '/.upload-' . $sid . '.part';
-        if (!is_file($part)) {
+        $count = isset($_POST['count']) ? (int) $_POST['count'] : -1;
+        if ($count < 1 || $count > 100000) {
+            wp_send_json_error(['message' => '分块数量无效，请重新上传']);
+        }
+        $cdir = WPBK_Util::ensure_backup_dir() . '/.upload-' . $sid;
+        if (!is_dir($cdir)) {
             wp_send_json_error(['message' => '分块会话已失效（可能中断太久），请重新上传']);
         }
-        $name = sanitize_file_name(wp_unslash($_POST['name'] ?? 'restore.zip'));        if (!preg_match('/\.zip$/i', $name)) {
+        // 逐序号检查：缺块就明确报错，绝不拼出残缺的包
+        $missing = [];
+        for ($i = 0; $i < $count; $i++) {
+            if (!is_file(sprintf('%s/chunk-%06d.bin', $cdir, $i))) {
+                $missing[] = $i;
+            }
+        }
+        if ($missing) {
+            wp_send_json_error(['message' => '有 ' . count($missing) . ' 个分块缺失（网络中断），请点「上传」重试']);
+        }
+        $name = sanitize_file_name(wp_unslash($_POST['name'] ?? 'restore.zip'));
+        if (!preg_match('/\.zip$/i', $name)) {
             $name .= '.zip';
         }
-        $dest = $dir . '/' . $name;
-        if (!@rename($part, $dest)) {
+        $dest = WPBK_Util::ensure_backup_dir() . '/' . $name;
+        $out = @fopen($dest, 'wb');
+        if (!$out) {
             wp_send_json_error(['message' => '保存上传文件失败，检查 wp-content/uploads 是否可写']);
         }
+        for ($i = 0; $i < $count; $i++) {
+            // 缺块检查已过，这里必然存在；失败即中止防止坏包
+            $bin = @file_get_contents(sprintf('%s/chunk-%06d.bin', $cdir, $i));
+            if ($bin === false || fwrite($out, $bin) === false) {
+                fclose($out);
+                @unlink($dest);
+                wp_send_json_error(['message' => '合并分块失败，请重新上传']);
+            }
+        }
+        fclose($out);
+        foreach ((glob($cdir . '/*') ?: []) as $f) {
+            @unlink($f);
+        }
+        @rmdir($cdir);
         self::up_finish($dest, $name, true, function ($msg) use ($dest) {
             @unlink($dest);
             wp_send_json_error(['message' => $msg]);

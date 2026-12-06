@@ -505,6 +505,13 @@
     }
     const $btn = $('#wpbk-upload-go').prop('disabled', true).text('上传中…');
     const file = input.files[0];
+    $('#wpbk-up-fill').css('width', '0%');
+    $('#wpbk-up-text').text('0%');
+    $('#wpbk-up-progress').show();
+    // 这台主机之前被 WAF 拦过直传：直接走分块，不把整个包白传一遍再重传
+    let forceChunk = false;
+    try { forceChunk = localStorage.getItem('wpbk_up_chunk') === '1'; } catch (err) {}
+    if (forceChunk) { chunkedUpload(file); return; }
     const fd = new FormData(this);
     fd.set('xhr', '1');
     $('#wpbk-up-fill').css('width', '0%');
@@ -527,7 +534,8 @@
       try { resp = JSON.parse(xhr.responseText); } catch (err) { resp = null; }
       if (resp && resp.success) { upDone(resp); return; }
       if (!resp && (xhr.status === 403 || xhr.status === 404)) {
-        // 主机 WAF 按内容把直传拦了：自动切分块，用户无感
+        // 主机 WAF 按内容把直传拦了：记住这台主机的脾气，以后直接走分块，不再整包白传一遍
+        try { localStorage.setItem('wpbk_up_chunk', '1'); } catch (err) {}
         chunkedUpload(file);
         return;
       }
@@ -568,51 +576,59 @@
     // 文件保留在输入框里，修好环境直接再点「上传」即可，不用重新选
   }
 
-  // 分块上传兜底：init 领会话 → 逐块 POST（2MB base64）→ done 校验入库
+  // 分块上传兜底：init 领会话 → 3 路并发逐块 POST → done 合并校验入库
   function chunkedUpload(file) {
-    $('#wpbk-up-text').text('主机拦截了直传，已自动改用分块上传…');
+    $('#wpbk-up-text').text('已改用分块上传…');
     $.post(WPBK.ajax, { action: 'wpbk_up_init', nonce: WPBK.nonce })
       .done(function (res) {
         if (!res.success) { upFail((res.data && res.data.message) || '分块上传启动失败'); return; }
         const sid = res.data.sid;
-        const step = res.data.chunk || 2097152;
+        const step = res.data.chunk || 4194304;
         const total = Math.ceil(file.size / step) || 1;
-        let seq = 0;
+        const CONC = 3; // 3 路并发：单连接跑不满主机带宽，多路能把速度提上去
+        let nextSeq = 0;
+        let doneCnt = 0;
+        let failed = false;
         const tick = function () {
-          const pct = Math.min(100, Math.round(Math.min(seq * step, file.size) / file.size * 100));
+          const pct = Math.min(100, Math.round(doneCnt / total * 100));
           $('#wpbk-up-fill').css('width', pct + '%');
-          $('#wpbk-up-text').text('分块上传 ' + pct + '%（' + seq + ' / ' + total + ' 块）');
+          $('#wpbk-up-text').text('分块上传 ' + pct + '%（' + doneCnt + ' / ' + total + ' 块 · ' + CONC + ' 路并发）');
         };
-        const next = function () {
+        const finish = function () {
+          $('#wpbk-up-text').text('分块传完，服务器合并 + 校验 manifest…');
+          $.post(WPBK.ajax, { action: 'wpbk_up_done', nonce: WPBK.nonce, sid: sid, count: total, name: file.name })
+            .done(function (r2) {
+              if (r2.success) upDone(r2);
+              else upFail((r2.data && r2.data.message) || '收尾失败');
+            })
+            .fail(function () { upFail('收尾请求失败，文件已传完，可重试'); });
+        };
+        const worker = function () {
+          if (failed || nextSeq >= total) return;
+          const seq = nextSeq++;
           const blob = file.slice(seq * step, (seq + 1) * step);
           const fr = new FileReader();
           fr.onload = function () {
-            const b64 = String(fr.result).split(',')[1];
-            $.post(WPBK.ajax, { action: 'wpbk_up_chunk', nonce: WPBK.nonce, sid: sid, data: b64 })
+            $.post(WPBK.ajax, { action: 'wpbk_up_chunk', nonce: WPBK.nonce, sid: sid, seq: seq, data: String(fr.result).split(',')[1] })
               .done(function (r) {
-                if (!r.success) { upFail((r.data && r.data.message) || '分块上传失败'); return; }
-                seq++;
+                if (failed) return;
+                if (!r.success) { failed = true; upFail((r.data && r.data.message) || '分块上传失败'); return; }
+                doneCnt++;
                 tick();
-                if (seq < total) next();
-                else {
-                  $('#wpbk-up-text').text('分块传完，服务器校验 manifest 中…');
-                  $.post(WPBK.ajax, { action: 'wpbk_up_done', nonce: WPBK.nonce, sid: sid, name: file.name })
-                    .done(function (r2) {
-                      if (r2.success) upDone(r2);
-                      else upFail((r2.data && r2.data.message) || '收尾失败');
-                    })
-                    .fail(function () { upFail('收尾请求失败，文件已传完，可重试'); });
-                }
+                if (doneCnt === total) finish();
+                else worker();
               })
               .fail(function (r) {
+                if (failed) return;
+                failed = true;
                 upFail('分块上传中断（HTTP ' + (r.status || '?') + '）。文件已保留，点「上传」可重试');
               });
           };
-          fr.onerror = function () { upFail('读取本地文件失败'); };
+          fr.onerror = function () { failed = true; upFail('读取本地文件失败'); };
           fr.readAsDataURL(blob);
         };
         tick();
-        next();
+        worker(); worker(); worker();
       })
       .fail(function () { upFail('分块上传启动请求失败，可重试'); });
   }
