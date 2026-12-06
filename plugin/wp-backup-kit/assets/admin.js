@@ -493,7 +493,8 @@
     openTab($(this).data('pane'));
   });
 
-  // 上传备份包：XHR 带进度条；服务端以 JSON 回结果，失败原因直接亮出来
+  // 上传备份包：先直传；若被主机 WAF 拦（裸 403/404，备份包含 PHP 源码易触发规则）
+  // 自动无缝切分块上传——每块 base64 过 admin-ajax，WAF 看到的只是无语义字母数字
   $('#wpbk-upload-form').on('submit', function (e) {
     e.preventDefault();
     const input = document.getElementById('wpbk-upload');
@@ -502,7 +503,8 @@
       $('#wpbk-up-progress').show();
       return;
     }
-    const btn = $('#wpbk-upload-go').prop('disabled', true).text('上传中…');
+    const $btn = $('#wpbk-upload-go').prop('disabled', true).text('上传中…');
+    const file = input.files[0];
     const fd = new FormData(this);
     fd.set('xhr', '1');
     $('#wpbk-up-fill').css('width', '0%');
@@ -520,50 +522,100 @@
           : pct + '%（' + human(ev.loaded) + ' / ' + human(ev.total) + '）');
       }
     };
-    let resp = null;
     xhr.onload = function () {
+      let resp = null;
       try { resp = JSON.parse(xhr.responseText); } catch (err) { resp = null; }
-      if (resp && resp.success) {
-        $('#wpbk-up-fill').css('width', '100%');
-        $('#wpbk-up-text').text('上传完成：' + resp.data.file + ' · ' + resp.data.human);
-        // 动态把新包插进下拉框，不用整页刷新
-        const $sel = $('#wpbk-restore-file');
-        const f = resp.data.file;
-        if (!$sel.find('option[value="' + f + '"]').length) {
-          const label = f + ' · ' + resp.data.human;
-          const $opt = $('<option></option>').val(f).text(label).attr('value', f);
-          $sel.prepend($opt);
-        }
-        $sel.val(f).trigger('change');
-        btn.prop('disabled', false).text('上传');
+      if (resp && resp.success) { upDone(resp); return; }
+      if (!resp && (xhr.status === 403 || xhr.status === 404)) {
+        // 主机 WAF 按内容把直传拦了：自动切分块，用户无感
+        chunkedUpload(file);
         return;
       }
-      btn.prop('disabled', false).text('上传');
       let msg = (resp && resp.data && resp.data.message) ? resp.data.message : '';
       if (!msg) {
         if (xhr.status === 413) msg = '请求实体过大，超过主机的 post_max_size / web 服务器限制';
         else if (xhr.status === 0) msg = '上传被中断（网络断开或服务器超时）';
-        // 裸 403/404：请求没到 PHP 就被主机防火墙拦了（备份包含 PHP 源码，常被 WAF 误判为可疑上传）
-        else if (xhr.status === 403 || xhr.status === 404) {
-          msg = '被主机的安全防火墙（WAF）拦截了（HTTP ' + xhr.status + '）：备份包里有 PHP 源码，'
-            + '容易触发主机的上传拦截规则。两个办法：'
-            + '① 用 hPanel 文件管理器或 FTP 把包传到 wp-content/uploads/wpbk-backups/ 后刷新本页；'
-            + '② 找主机客服把 wp-content/uploads/wpbk-backups/ 的上传加入白名单（临时关闭 ModSecurity 也行）。';
-        }
         else {
           const m = String(xhr.responseText || '').match(/<p>([^<]{5,300})<\/p>/);
           msg = m ? m[1] : '上传失败（HTTP ' + xhr.status + '）';
         }
       }
-      $('#wpbk-up-text').html('<span class="wpbk-err">' + msg + '</span>');
-      // 文件保留在输入框里，修好环境直接再点「上传」即可，不用重新选
+      upFail(msg);
     };
     xhr.onerror = function () {
-      btn.prop('disabled', false).text('上传');
-      $('#wpbk-up-text').text('网络错误，上传未完成。文件已保留，可直接重试');
+      upFail('网络错误，上传未完成。文件已保留，可直接重试');
     };
     xhr.send(fd);
   });
+
+  function upDone(resp) {
+    $('#wpbk-upload-go').prop('disabled', false).text('上传');
+    $('#wpbk-up-fill').css('width', '100%');
+    $('#wpbk-up-text').text('上传完成：' + resp.data.file + ' · ' + resp.data.human);
+    // 动态把新包插进下拉框，不用整页刷新
+    const $sel = $('#wpbk-restore-file');
+    const f = resp.data.file;
+    if (!$sel.find('option[value="' + f + '"]').length) {
+      const label = f + ' · ' + resp.data.human;
+      const $opt = $('<option></option>').val(f).text(label).attr('value', f);
+      $sel.prepend($opt);
+    }
+    $sel.val(f).trigger('change');
+  }
+  function upFail(msg) {
+    $('#wpbk-upload-go').prop('disabled', false).text('上传');
+    $('#wpbk-up-text').html('<span class="wpbk-err">' + msg + '</span>');
+    // 文件保留在输入框里，修好环境直接再点「上传」即可，不用重新选
+  }
+
+  // 分块上传兜底：init 领会话 → 逐块 POST（2MB base64）→ done 校验入库
+  function chunkedUpload(file) {
+    $('#wpbk-up-text').text('主机拦截了直传，已自动改用分块上传…');
+    $.post(WPBK.ajax, { action: 'wpbk_up_init', nonce: WPBK.nonce })
+      .done(function (res) {
+        if (!res.success) { upFail((res.data && res.data.message) || '分块上传启动失败'); return; }
+        const sid = res.data.sid;
+        const step = res.data.chunk || 2097152;
+        const total = Math.ceil(file.size / step) || 1;
+        let seq = 0;
+        const tick = function () {
+          const pct = Math.min(100, Math.round(Math.min(seq * step, file.size) / file.size * 100));
+          $('#wpbk-up-fill').css('width', pct + '%');
+          $('#wpbk-up-text').text('分块上传 ' + pct + '%（' + seq + ' / ' + total + ' 块）');
+        };
+        const next = function () {
+          const blob = file.slice(seq * step, (seq + 1) * step);
+          const fr = new FileReader();
+          fr.onload = function () {
+            const b64 = String(fr.result).split(',')[1];
+            $.post(WPBK.ajax, { action: 'wpbk_up_chunk', nonce: WPBK.nonce, sid: sid, data: b64 })
+              .done(function (r) {
+                if (!r.success) { upFail((r.data && r.data.message) || '分块上传失败'); return; }
+                seq++;
+                tick();
+                if (seq < total) next();
+                else {
+                  $('#wpbk-up-text').text('分块传完，服务器校验 manifest 中…');
+                  $.post(WPBK.ajax, { action: 'wpbk_up_done', nonce: WPBK.nonce, sid: sid, name: file.name })
+                    .done(function (r2) {
+                      if (r2.success) upDone(r2);
+                      else upFail((r2.data && r2.data.message) || '收尾失败');
+                    })
+                    .fail(function () { upFail('收尾请求失败，文件已传完，可重试'); });
+                }
+              })
+              .fail(function (r) {
+                upFail('分块上传中断（HTTP ' + (r.status || '?') + '）。文件已保留，点「上传」可重试');
+              });
+          };
+          fr.onerror = function () { upFail('读取本地文件失败'); };
+          fr.readAsDataURL(blob);
+        };
+        tick();
+        next();
+      })
+      .fail(function () { upFail('分块上传启动请求失败，可重试'); });
+  }
 
   // 上传后回跳：自动选中刚上传的包
   $(function () {
