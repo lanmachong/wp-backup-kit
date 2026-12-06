@@ -1,0 +1,613 @@
+(function ($) {
+  const post = (action, data) =>
+    $.post(WPBK.ajax, $.extend({ action: action, nonce: WPBK.nonce }, data || {}));
+
+  const human = (b) => {
+    b = +b || 0;
+    if (b < 1024) return b + ' B';
+    if (b < 1048576) return (b / 1024).toFixed(0) + ' KB';
+    if (b < 1073741824) return (b / 1048576).toFixed(1) + ' MB';
+    return (b / 1073741824).toFixed(2) + ' GB';
+  };
+
+  // 目录表：每一行就是备份范围，勾选即生效，表尾实时合计
+  let DIRS = null;
+
+  function pickSum() {
+    if (!DIRS) return;
+    let n = 0, files = 0, raw = 0, packed = 0, empty = 0;
+    $('.wpbk-pick:checked').each(function () {
+      const v = DIRS[$(this).data('dir')];
+      if (!v) return;
+      n++;
+      if (v.count > 0) { files += v.count; raw += v.bytes || 0; packed += v.packed || 0; } else { empty++; }
+    });
+    $('#wpbk-pick-files').text(files);
+    $('#wpbk-pick-raw').text(human(raw));
+    $('#wpbk-pick-packed').text(human(packed));
+    $('#wpbk-pick-note').text(n + ' 个目录' + (empty ? '（其中 ' + empty + ' 个当前模式下无可打包文件）' : ''));
+    $('#wpbk-start-est').text('当前范围预计 ' + human(packed) + ' · ' + files + ' 个文件（不含数据库）');
+  }
+
+  function setPicks(fn) {
+    $('.wpbk-pick').each(function () {
+      if (this.disabled) return;      // 必需项锁死
+      const k = $(this).data('dir');
+      $(this).prop('checked', !!fn(k, DIRS[k]));
+    });
+    pickSum();
+  }
+
+  function pickPayload() {
+    if (!DIRS) return {};           // 没扫过就按模式默认，不要凭空传空清单
+    const arr = [];
+    $('.wpbk-pick:checked').each(function () { arr.push($(this).data('dir')); });
+    return { pick_mode: 'custom', pick: arr };
+  }
+
+  const KIND_TAG = {
+    required: '必需', self: '本插件备份', always: '系统垃圾',
+    trash: '回收站', oldbackup: '旧备份包', regen: '可再生成', optional: ''
+  };
+  const NICE = {
+    '#root': '根目录文件（wp-config.php / index.php 等）',
+    'wp-content/#files': 'wp-content 根下文件（object-cache.php 等）',
+    'wp-content/uploads/#files': 'uploads 根下散文件'
+  };
+
+  // 1. 扫描
+  function renderScan(d) {
+    let html = '<table class="widefat striped wpbk-tbl"><thead><tr><th>模式</th><th>文件数</th><th>原始体积</th>' +
+      '<th title="按实测压缩率折算：已压缩媒体≈1，PHP/CSS/JS≈0.3">预计包体</th></tr></thead><tbody>';
+    Object.keys(d.profiles).forEach(function (k) {
+      const p = d.profiles[k];
+      if (p.pending) {
+        html += '<tr><td><b>' + p.label + '</b><br><code>' + k + '</code></td>' +
+          '<td colspan="3" class="wpbk-hint">需先采集前端引用（要爬一遍站，点下面的「测算克隆包」）</td></tr>';
+      } else {
+        html += '<tr><td><b>' + p.label + '</b><br><code>' + k + '</code></td><td>' + p.files + '</td>' +
+          '<td>' + p.human + '</td><td><b>' + p.packed_human + '</b></td></tr>';
+      }
+    });
+    html += '</tbody></table>';
+    html += '<p class="wpbk-hint">原始体积 = 文件实际字节；预计包体 = 按压缩率折算后的大小。数据库另算：约 ' + human(d.db) + '</p>';
+
+    // 备份范围表：目录 + 勾选 + 合计
+    DIRS = (d.dirs && Object.keys(d.dirs).length) ? d.dirs : null;
+    if (DIRS) {
+      const from = d.scope_from;
+      const cur = $('input[name=wpbk-profile]:checked').val();
+      html += '<div class="wpbk-scope-hd"><b>备份范围</b>（勾选即生效，取消的目录整个不进包）' +
+        '<span class="wpbk-hint">' + (from && from !== cur
+          ? '该模式还没采集，下面按「完整备份」口径展示，先点「测算克隆包」才准'
+          : '按当前模式口径测算') + '</span></div>';
+      html += '<p class="wpbk-row wpbk-scope-btns">' +
+        '<button type="button" class="button button-small" id="wpbk-pick-default">按模式默认</button>' +
+        '<button type="button" class="button button-small" id="wpbk-pick-all">全选</button>' +
+        '<button type="button" class="button button-small" id="wpbk-pick-none">仅必需</button>' +
+        '<span class="wpbk-hint">灰色为必需项，不打包就跑不起来</span></p>';
+      html += '<div class="wpbk-dirs"><table class="widefat striped wpbk-tbl wpbk-dirtbl"><thead><tr>' +
+        '<th style="width:32px"></th><th>目录</th><th>文件</th><th>体积</th><th>预计包体</th><th>占全站</th><th>说明</th>' +
+        '</tr></thead><tbody>';
+      Object.keys(DIRS).forEach(function (k) {
+        const v = DIRS[k];
+        const on = v.count > 0;
+        let note = KIND_TAG[v.kind] || '';
+        if (v.count > 0 && v.skip > 0) {
+          note += (note ? ' · ' : '') + '另有 ' + v.skip + ' 个按规则不打包';
+        } else if (v.count === 0 && v.skip > 0) {
+          note += (note ? ' · ' : '') + '当前模式下 ' + v.skip + ' 个文件不打包';
+        }
+        const pct = d.profiles.full && d.profiles.full.bytes
+          ? Math.round((v.count ? v.bytes : 0) / d.profiles.full.bytes * 100) : 0;
+        html += '<tr' + (v.required ? ' class="wpbk-req"' : '') + '><td><input type="checkbox" class="wpbk-pick" data-dir="' + k + '"' +
+          (on ? ' checked' : '') + (v.required ? ' disabled' : '') + '></td>' +
+          '<td><code>' + (NICE[k] || k) + '</code></td>' +
+          '<td>' + v.count + '</td>' +
+          '<td>' + (v.count ? human(v.bytes) : '<span class="wpbk-hint">' + (v.skip ? human(v.skip_bytes) : '—') + '</span>') + '</td>' +
+          '<td>' + (v.count ? human(v.packed) : '—') + '</td>' +
+          '<td>' + (pct ? pct + '%' : '—') + '</td>' +
+          '<td>' + (note ? '<span class="wpbk-hint">' + note + '</span>' : '') + '</td></tr>';
+      });
+      html += '</tbody><tfoot><tr class="wpbk-total"><td></td><td><b>合计</b> <span id="wpbk-pick-note" class="wpbk-hint"></span></td>' +
+        '<td><b id="wpbk-pick-files">0</b></td><td><b id="wpbk-pick-raw">0</b></td>' +
+        '<td><b id="wpbk-pick-packed">0</b></td><td colspan="2" class="wpbk-hint">不含数据库（约 ' + human(d.db) + '）</td></tr></tfoot></table></div>';
+    } else {
+      html += '<p class="wpbk-hint">没有可选的目录数据。</p>';
+    }
+
+    const full = d.profiles.full;
+    if (full) {
+      const t = full.by_type || {};
+      const label = { core: '核心', plugins: '插件', themes: '主题', media: '母版图', thumb: '缩略图', scaled: 'scaled 主图', video: '视频', doc: '文档', config: '配置', content: '其它（语言包等）' };
+      const parts = Object.keys(t).sort(function (a, b) { return t[b].bytes - t[a].bytes; })
+        .map(function (k) { return (label[k] || k) + ' ' + t[k].count + ' 个 / ' + human(t[k].bytes); });
+      if (parts.length) html += '<p class="wpbk-hint">' + parts.join(' · ') + '</p>';
+      if (full.trash && full.trash.count) {
+        html += '<p class="wpbk-hint wpbk-err">已排除媒体回收站：' + full.trash.count + ' 个文件 / ' +
+          human(full.trash.bytes) + '。这类目录是插件把「判定未使用」的图挪出来的暂存区，要一起打包请勾选「包含媒体回收站」。</p>';
+      }
+      if (full.oldbackup && full.oldbackup.count) {
+        html += '<p class="wpbk-hint wpbk-err">已排除其他备份包：' + full.oldbackup.count + ' 个文件 / ' +
+          human(full.oldbackup.bytes) + '（wpvivid 等旧备份，备份里套备份没有意义）。要一起打包请勾选「包含其他备份包」。</p>';
+      }
+    }
+
+    if (d.harvest) {
+      // 时间一律以服务器为准（服务端已格式化好，前端不再转时区）
+      const htime = d.harvest.time_human || (new Date(d.harvest.time * 1000).toISOString().replace('T', ' ').slice(0, 16) + '（UTC）');
+      html += '<p class="wpbk-hint">引用清单采集于 ' + htime +
+        '：' + d.harvest.pages + ' 页 / ' + d.harvest.refs + ' 条引用 → 保留 ' + d.harvest.picked + ' 张图</p>';
+    }
+    html += '<p class="wpbk-row"><button class="button" id="wpbk-measure">' +
+      (d.harvest ? '重新测算克隆包' : '测算克隆包') + '</button>' +
+      '<span class="wpbk-hint">只爬站统计，不写包，不落盘</span></p>';
+    html += '<div id="wpbk-measure-result" class="wpbk-result"></div>';
+    $('#wpbk-scan-result').html(html);
+    pickSum();
+  }
+
+  function scan(extra) {
+    const btn = $('#wpbk-scan').prop('disabled', true).text('扫描中…');
+    $('#wpbk-scan-result').html('<p class="wpbk-hint">正在遍历文件，站点大时需要十几秒…</p>');
+    post('wpbk_scan', {
+      cap: $('#wpbk-cap').val(),
+      profile: $('input[name=wpbk-profile]:checked').val(),
+      trash: $('#wpbk-trash').is(':checked') ? 1 : 0,
+      backups: $('#wpbk-backups').is(':checked') ? 1 : 0
+    })
+      .done(function (res) {
+        if (!res.success) {
+          $('#wpbk-scan-result').html('<p class="wpbk-err">' + (res.data && res.data.message || '扫描失败') + '</p>');
+          return;
+        }
+        renderScan(res.data);
+        if (extra) $('#wpbk-scan-result').prepend(extra);
+      })
+      .fail(function () {
+        $('#wpbk-scan-result').html('<p class="wpbk-err">请求失败，可能被安全插件拦截或超时，建议改用 WP-CLI：wp wpbk scan</p>');
+      })
+      .always(function () {
+        btn.prop('disabled', false).text('重新扫描');
+      });
+  }
+
+  $('#wpbk-scan').on('click', scan);
+
+  // 目录表是动态渲染的，事件全部委托到 document
+  $(document).on('click', '#wpbk-pick-default', function () {
+    setPicks(function (k, v) { return v && v.count > 0; });
+  });
+  $(document).on('click', '#wpbk-pick-all', function () {
+    setPicks(function () { return true; });
+  });
+  $(document).on('click', '#wpbk-pick-none', function () {
+    setPicks(function () { return false; });
+  });
+  $(document).on('change', '.wpbk-pick', pickSum);
+
+  // 两个「包含」开关会改变全站口径，扫描数据就过期了
+  $('#wpbk-trash, #wpbk-backups').on('change', function () {
+    if (DIRS) $('#wpbk-pick-note').text('开关已改，重新扫描后合计才准');
+  });
+
+  // 换模式后目录口径不同（精简去缩略图、克隆只留引用图），必须重扫
+  $('input[name=wpbk-profile]').on('change', function () {
+    if (!DIRS) return;
+    DIRS = null;
+    $('#wpbk-scan-result').prepend('<p class="wpbk-hint wpbk-err">模式已切换，点「重新扫描」刷新目录口径与体积（当前合计作废）。</p>');
+    if ($('#wpbk-pick-note').length) $('#wpbk-pick-note').text('模式已切换，请重新扫描');
+    $('#wpbk-start-est').text('');
+  });
+
+  // 测算克隆包：采集 → 生成保留清单 → 按清单重新估算
+  $(document).on('click', '#wpbk-measure', function () {
+    const $b = $(this).prop('disabled', true).text('采集中…');
+    const $out = $('#wpbk-measure-result').html('<p class="wpbk-hint">正在读取 sitemap 并抓取页面…</p>');
+    post('wpbk_measure_start', { cap: $('#wpbk-cap').val() })
+      .done(function (res) {
+        if (!res.success) { $out.html('<p class="wpbk-err">' + (res.data && res.data.message || '启动失败') + '</p>'); $b.prop('disabled', false).text('重新测算克隆包'); return; }
+        measureStep();
+      })
+      .fail(function () { $out.html('<p class="wpbk-err">启动请求失败</p>'); $b.prop('disabled', false).text('重新测算克隆包'); });
+
+    function measureStep() {
+      post('wpbk_measure_step')
+        .done(function (res) {
+          if (!res.success) {
+            $out.html('<p class="wpbk-err">' + (res.data && res.data.message || '采集中断') + '</p>');
+            $b.prop('disabled', false).text('重新测算克隆包');
+            return;
+          }
+          const d = res.data;
+          if (!d.done) {
+            $out.html('<p class="wpbk-hint">已抓 ' + d.pages + ' 页 / ' + d.refs + ' 条引用（' + d.progress + '%）…</p>');
+            setTimeout(measureStep, 300);
+            return;
+          }
+          const msg = '<p><b>克隆包预计 ' + d.packed_human + '</b>（原始 ' + d.human + '，' + d.files + ' 个文件）· ' +
+            d.pages + ' 页 / ' + d.refs + ' 条引用 → 保留 ' + d.picked +
+            ' 张图（丢弃 ' + d.dropped + ' 个尺寸），图片合计 ' + d.image_bytes + '</p>';
+          $b.prop('disabled', false).text('重新测算克隆包');
+          scan(msg);
+        })
+        .fail(function () {
+          $out.html('<p class="wpbk-err">请求中断，可改用 WP-CLI：wp wpbk harvest && wp wpbk scan</p>');
+          $b.prop('disabled', false).text('重新测算克隆包');
+        });
+    }
+  });
+
+  // 换限宽后旧清单失效，提示重测
+  $('#wpbk-cap').on('change', function () {
+    if ($('#wpbk-measure').length) {
+      $('#wpbk-measure-result').html('<p class="wpbk-hint">限宽已改，需重新测算才会按新宽度选图。</p>');
+    }
+  });
+
+  // 2. 备份
+  let running = false;
+  let reloaded = false;
+  function step() {
+    post('wpbk_step')
+      .done(function (res) {
+        if (!res.success) {
+          stop(res.data && res.data.message || '步骤失败');
+          return;
+        }
+        paint(res.data, true);
+        if (res.data.phase === 'done' || res.data.phase === 'error') {
+          stop();
+        } else {
+          setTimeout(step, 300);
+        }
+      })
+      .fail(function () { stop('请求中断'); });
+  }
+
+  function paint(s, allowReload) {
+    $('#wpbk-progress-card').show();
+    $('#wpbk-phase').text(s.phase);
+    $('#wpbk-bar-fill').css('width', (s.progress || 0) + '%');
+    let text = '进度 ' + s.progress + '% · 文件 ' + s.files_done + '/' + s.files_total + ' · 已写 ' + human(s.bytes);
+    if (s.phase === 'error') text = '出错：' + (s.error || '未知');
+    if (s.phase === 'done') text = '完成：' + (s.archive || '') + ' · ' + human(s.bytes);
+    $('#wpbk-progress-text').text(text);
+    if (s.log) $('#wpbk-log').text(s.log.join('\n'));
+    if (s.phase === 'done' || s.phase === 'error') {
+      $('#wpbk-resume-row').toggle(s.phase === 'error');
+    }
+    // 只允许「本次任务跑到完成」触发一次刷新，避免每次进页面都重载（会闪）
+    if (s.phase === 'done' && allowReload && !reloaded) {
+      reloaded = true;
+      setTimeout(function () { location.reload(); }, 1500);
+    }
+  }
+
+  function stop(msg) {
+    running = false;
+    $('#wpbk-start').prop('disabled', false);
+    $('#wpbk-abort').prop('disabled', true);
+    if (msg) $('#wpbk-progress-text').append(' · ' + msg);
+  }
+
+  $('#wpbk-start').on('click', function () {
+    if (running) return;
+    const profile = $('input[name=wpbk-profile]:checked').val();
+    const cap = $('#wpbk-cap').val();
+    running = true;
+    $(this).prop('disabled', true);
+    $('#wpbk-abort').prop('disabled', false);
+    $('#wpbk-progress-card').show();
+    $('#wpbk-bar-fill').css('width', '0%');
+    $('#wpbk-progress-text').text('启动中…');
+    post('wpbk_start', $.extend({
+      profile: profile,
+      cap: cap,
+      trash: $('#wpbk-trash').is(':checked') ? 1 : 0,
+      backups: $('#wpbk-backups').is(':checked') ? 1 : 0
+    }, pickPayload()))
+      .done(function (res) {
+        if (!res.success) { stop(res.data && res.data.message || '启动失败'); return; }
+        step();
+      })
+      .fail(function () { stop('启动请求失败'); });
+  });
+
+  $('#wpbk-abort').on('click', function () {
+    post('wpbk_abort').always(function () {
+      running = false;
+      $('#wpbk-progress-text').text('已中止');
+      setTimeout(function () { location.reload(); }, 800);
+    });
+  });
+
+  // 3. 校验
+  $(document).on('click', '.wpbk-verify', function () {
+    const f = $(this).data('file');
+    const $btn = $(this).prop('disabled', true).text('校验中…');
+    post('wpbk_verify', { file: f })
+      .done(function (res) {
+        if (!res.success) { alert(res.data && res.data.message || '校验失败'); return; }
+        const d = res.data;
+        let msg = '包内条目 ' + d.entries + ' 个\n';
+        const m = d.manifest;
+        if (m) {
+          msg += '模式 ' + m.profile + ' / 生成 ' + m.created + ' / ' + m.bytes + '\n';
+          if (m.scope) {
+            const s = m.scope;
+            msg += '范围：' + (s.picked === null ? '全站（按模式规则）' : s.picked.length + ' 个自选目录') +
+              (s.include_trash ? ' + 媒体回收站' : '') + (s.include_backups ? ' + 其他备份包' : '') + '\n';
+          }
+          if (m.dirs) {
+            const keys = Object.keys(m.dirs).slice(0, 6);
+            msg += '包内目录：' + keys.map(function (k) {
+              return k + '(' + m.dirs[k].count + '/' + m.dirs[k].human + ')';
+            }).join('，') + (Object.keys(m.dirs).length > 6 ? ' 等' : '') + '\n';
+          }
+        }
+        msg += d.missing_count ? '缺失 ' + d.missing_count + ' 个，例如：\n' + d.missing.slice(0, 5).join('\n') : '校验通过，无缺失';
+        alert(msg);
+      })
+      .always(function () { $btn.prop('disabled', false).text('校验'); });
+  });
+
+  // 4. 修剪元数据
+  $('#wpbk-prune').on('click', function () {
+    if (!confirm('只修改附件元数据，不会删除图片。继续？')) return;
+    const $b = $(this).prop('disabled', true).text('处理中…');
+    post('wpbk_prune')
+      .done(function (res) {
+        $('#wpbk-prune-result').html('<p>' + ((res.data && res.data.message) || '完成') + '</p>');
+      })
+      .always(function () { $b.prop('disabled', false).text('修剪附件元数据'); });
+  });
+
+  // 5. 恢复
+  let restoring = false;
+  let rDone = false;
+
+  function rPaint(d, opts) {
+    opts = opts || {};
+    $('#wpbk-restore-progress').show();
+    $('#wpbk-r-bar').css('width', (d.progress || 0) + '%');
+    let t = '进度 ' + d.progress + '% · 已写 ' + d.written + '/' + d.total + ' 个文件';
+    if (d.phase === 'db') t = '进度 ' + d.progress + '% · 导入数据库，已执行 ' + d.db_stmts + ' 条 SQL';
+    if (d.phase === 'finalize') t = '收尾：刷新缓存、对齐域名…';
+    if (d.phase === 'done') t = '恢复完成：' + d.written + ' 个文件、' + d.db_stmts + ' 条 SQL';
+    if (d.phase === 'error') t = '恢复出错，已停下（可查看下面的日志）';
+    if (d.errs && d.errs.length) t += ' · ' + d.errs.length + ' 个文件异常';
+    if (d.db_errs && d.db_errs.length) t += ' · ' + d.db_errs.length + ' 条 SQL 报错';
+    $('#wpbk-r-text').text(t);
+    if (d.log && d.log.length) $('#wpbk-r-log').text(d.log.join('\n'));
+
+    if (d.phase === 'done' || d.phase === 'error') {
+      restoring = false;
+      $('#wpbk-restore-go').prop('disabled', false);
+      $('#wpbk-restore-abort').prop('disabled', true);
+      if (opts.alert && !rDone) {
+        rDone = true;
+        let msg = '恢复' + (d.phase === 'done' ? '完成' : '出错') + '。\n文件 ' + d.written + '/' + d.total + '，SQL ' + d.db_stmts + ' 条。';
+        if (d.errs && d.errs.length) msg += '\n文件异常：\n' + d.errs.slice(0, 5).join('\n');
+        if (d.db_errs && d.db_errs.length) msg += '\nSQL 报错：\n' + d.db_errs.slice(0, 5).join('\n');
+        if (d.note) msg += '\n' + d.note;
+        alert(msg);
+      }
+      if (d.phase === 'done' && opts.reload) {
+        setTimeout(function () { location.reload(); }, 1800);
+      }
+    }
+  }
+
+  function rStep() {
+    post('wpbk_restore_step')
+      .done(function (res) {
+        if (!res.success) {
+          rPaint({ phase: 'error', progress: 100, written: 0, total: 0, db_stmts: 0, db_errs: [], errs: [(res.data && res.data.message) || '步骤失败'] }, { alert: true });
+          return;
+        }
+        rPaint(res.data, { alert: true, reload: true });
+        if (['files', 'db', 'finalize'].indexOf(res.data.phase) >= 0) {
+          setTimeout(rStep, 400);
+        }
+      })
+      .fail(function () {
+        rPaint({ phase: 'error', progress: 100, written: 0, total: 0, db_stmts: 0, db_errs: [], errs: ['请求中断（可刷新页面查看进度）'] }, { alert: true });
+      });
+  }
+
+  $('#wpbk-restore-go').on('click', function () {
+    if (restoring) return;
+    const file = $('#wpbk-restore-file').val();
+    if (!file) { alert('先选一个备份包'); return; }
+    const files = $('#wpbk-r-files').is(':checked');
+    const db = $('#wpbk-r-db').is(':checked');
+    if (!files && !db) { alert('至少要恢复文件或数据库中的一项'); return; }
+    const warn = '即将用「' + file + '」覆盖本站' +
+      (files ? '文件' : '') + (files && db ? '和' : '') + (db ? '数据库' : '') + '。\n' +
+      '这会替换现有内容和设置，无法撤销。\n\n确定继续？';
+    if (!confirm(warn)) return;
+    if (!confirm('再确认一次：现在开始恢复 ' + file + '？')) return;
+
+    restoring = true;
+    rDone = false;
+    $(this).prop('disabled', true);
+    $('#wpbk-restore-abort').prop('disabled', false);
+    $('#wpbk-restore-progress').show();
+    $('#wpbk-r-bar').css('width', '0%');
+    $('#wpbk-r-text').text('准备中…');
+    post('wpbk_restore_start', {
+      file: file,
+      files: files ? 1 : 0,
+      db: db ? 1 : 0,
+      config: $('#wpbk-r-config').is(':checked') ? 1 : 0
+    })
+      .done(function (res) {
+        if (!res.success) {
+          restoring = false;
+          $('#wpbk-restore-go').prop('disabled', false);
+          $('#wpbk-restore-abort').prop('disabled', true);
+          $('#wpbk-r-text').text((res.data && res.data.message) || '启动失败');
+          return;
+        }
+        rPaint(res.data, {});
+        rStep();
+      })
+      .fail(function () {
+        restoring = false;
+        $('#wpbk-restore-go').prop('disabled', false);
+        $('#wpbk-r-text').text('启动请求失败');
+      });
+  });
+
+  $('#wpbk-restore-abort').on('click', function () {
+    if (!confirm('中止恢复？已覆盖的文件不会回滚。')) return;
+    post('wpbk_restore_abort').always(function () {
+      restoring = false;
+      $('#wpbk-r-text').text('已中止');
+      $('#wpbk-restore-go').prop('disabled', false);
+      $('#wpbk-restore-abort').prop('disabled', true);
+    });
+  });
+
+  // 历史表里的「恢复」按钮：切到恢复 tab，选中对应包
+  $(document).on('click', '.wpbk-restore-pick', function () {
+    const f = $(this).data('file');
+    const $sel = $('#wpbk-restore-file');
+    if (!$sel.find('option[value="' + f + '"]').length) {
+      $sel.append('<option></option>').val(f).find('option:last').text(f);
+    }
+    $sel.val(f).trigger('change');
+    openTab('restore');
+  });
+
+  // ---------- tab 切换：备份 / 恢复 ----------
+  function openTab(name) {
+    $('.wpbk-tabs .nav-tab').removeClass('nav-tab-active')
+      .filter('[data-pane="' + name + '"]').addClass('nav-tab-active');
+    $('#wpbk-tab-backup, #wpbk-tab-restore').hide();
+    $('#wpbk-tab-' + name).show();
+  }
+  $(document).on('click', '.wpbk-tabs .nav-tab', function (e) {
+    e.preventDefault();
+    openTab($(this).data('pane'));
+  });
+
+  // 上传备份包：XHR 带进度条（form 原生提交会整页跳转、大包无反馈）
+  $('#wpbk-upload-form').on('submit', function (e) {
+    e.preventDefault();
+    const input = document.getElementById('wpbk-upload');
+    if (!input.files.length) {
+      $('#wpbk-up-text').text('先选一个 zip 文件');
+      $('#wpbk-up-progress').show();
+      return;
+    }
+    const btn = $('#wpbk-upload-go').prop('disabled', true).text('上传中…');
+    $('#wpbk-up-fill').css('width', '0%');
+    $('#wpbk-up-text').text('0%');
+    $('#wpbk-up-progress').show();
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', this.action);
+    xhr.responseType = 'text';
+    xhr.upload.onprogress = function (ev) {
+      if (ev.lengthComputable) {
+        const pct = Math.round(ev.loaded / ev.total * 100);
+        $('#wpbk-up-fill').css('width', pct + '%');
+        $('#wpbk-up-text').text(pct + '%（' + human(ev.loaded) + ' / ' + human(ev.total) + '），大包主机要处理一会儿…');
+      }
+    };
+    xhr.onload = function () {
+      const ok = xhr.status === 200 && (xhr.responseURL || '').indexOf('wpbk_file=') >= 0;
+      if (ok) {
+        $('#wpbk-up-fill').css('width', '100%');
+        $('#wpbk-up-text').text('上传完成，刷新列表…');
+        location.reload();
+        return;
+      }
+      btn.prop('disabled', false).text('上传');
+      let msg = '上传失败';
+      if (xhr.status === 0) {
+        msg = '上传被中断（可能是主机 post_max_size 限制或网络断开）';
+      } else {
+        const t = String(xhr.responseText || '');
+        const m = t.match(/<p>([^<]{5,300})<\/p>/);
+        if (m) msg = m[1];
+      }
+      $('#wpbk-up-text').html('<span class="wpbk-err">' + msg + '</span>');
+    };
+    xhr.onerror = function () {
+      btn.prop('disabled', false).text('上传');
+      $('#wpbk-up-text').text('网络错误，上传未完成');
+    };
+    xhr.send(new FormData(this));
+  });
+
+  // 上传后回跳：自动选中刚上传的包
+  $(function () {
+    const q = new URLSearchParams(location.search).get('wpbk_file');
+    if (q) {
+      const $sel = $('#wpbk-restore-file');
+      if ($sel.find('option[value="' + q + '"]').length) {
+        $sel.val(q).trigger('change');
+        openTab('restore');
+      }
+    }
+    $('#wpbk-restore-file').on('change', function () {
+      $('#wpbk-restore-est').text($(this).val() ? '将用这个包覆盖本站' : '');
+    });
+  });
+
+  // 恢复任务在跑时刷新页面：接着轮询；已完成则只静态展示
+  $(function () {
+    if (!$('#wpbk-restore-card').length) return;
+    post('wpbk_restore_status').done(function (res) {
+      if (!res.success || !res.data || res.data.phase === 'none') return;
+      const d = res.data;
+      if (['files', 'db', 'finalize'].indexOf(d.phase) >= 0) {
+        openTab('restore');
+        restoring = true;
+        $('#wpbk-restore-progress').show();
+        $('#wpbk-restore-go').prop('disabled', true);
+        $('#wpbk-restore-abort').prop('disabled', false);
+        rPaint(d, {});
+        setTimeout(rStep, 300);
+      } else if (d.phase === 'done') {
+        rPaint(d, {});
+        $('#wpbk-restore-progress').show();
+      }
+    });
+  });
+
+  // 页面刷新后若还有未完成任务，自动接管；已完成就只展示结果，不再轮询/刷新
+  $(function () {
+    if ($('#wpbk-progress-card').is(':visible')) {
+      post('wpbk_status').done(function (res) {
+        if (!res.success || !res.data) return;
+        const d = res.data;
+        if (['harvest', 'list', 'db', 'files', 'finalize'].indexOf(d.phase) >= 0) {
+          openTab('backup');
+          running = true;
+          $('#wpbk-start').prop('disabled', true);
+          $('#wpbk-abort').prop('disabled', false);
+          paint(d, false);
+          setTimeout(step, 200);
+        }
+        // done / error：保持静态展示，绝不自动 reload（之前就是这个循环让页面一直闪）
+      });
+    }
+  });
+
+  // 中断后的继续 / 放弃
+  $('#wpbk-resume').on('click', function () {
+    if (running) return;
+    running = true;
+    $(this).prop('disabled', true);
+    $('#wpbk-start').prop('disabled', true);
+    $('#wpbk-abort').prop('disabled', false);
+    step();
+  });
+  $('#wpbk-abort2').on('click', function () {
+    if (!confirm('放弃这个未完成的任务并清理临时文件？已写的半成品包会被删除。')) return;
+    post('wpbk_abort').always(function () { location.reload(); });
+  });
+})(jQuery);

@@ -1,0 +1,763 @@
+<?php
+defined('ABSPATH') || exit;
+
+class WPBK_Admin
+{
+    const CAP = 'manage_options';
+
+    public static function init()
+    {
+        add_action('admin_menu', [__CLASS__, 'menu']);
+        add_action('admin_enqueue_scripts', [__CLASS__, 'assets']);
+        foreach (['wpbk_scan', 'wpbk_measure_start', 'wpbk_measure_step', 'wpbk_harvest_clear', 'wpbk_start', 'wpbk_step', 'wpbk_status', 'wpbk_abort', 'wpbk_prune', 'wpbk_verify', 'wpbk_restore_start', 'wpbk_restore_step', 'wpbk_restore_status', 'wpbk_restore_abort'] as $a) {
+            add_action('wp_ajax_' . $a, [__CLASS__, 'ajax_' . str_replace('wpbk_', '', $a)]);
+        }
+        add_action('admin_post_wpbk_download', [__CLASS__, 'download']);
+        add_action('admin_post_wpbk_delete', [__CLASS__, 'delete_file']);
+        add_action('admin_post_wpbk_upload', [__CLASS__, 'upload']);
+    }
+
+    public static function menu()
+    {
+        add_menu_page(
+            'WP 备份工具箱',
+            'WP 备份工具箱',
+            self::CAP,
+            'wpbk',
+            [__CLASS__, 'render'],
+            'dashicons-database-export',
+            81
+        );
+    }
+
+    /** 资源版本号：版本号 + 文件 mtime，改前端即自动刷新缓存 */
+    private static function asset_ver($rel)
+    {
+        $path = WPBK_DIR . $rel;
+        return WPBK_VERSION . '.' . (file_exists($path) ? filemtime($path) : 0);
+    }
+
+    public static function assets($hook)
+    {        if ($hook !== 'toplevel_page_wpbk') {
+            return;
+        }
+        // 用文件 mtime 做 cache bust：只改前端不改版本号时，浏览器也能立刻拿到新资源
+        wp_enqueue_style('wpbk-admin', WPBK_URL . 'assets/admin.css', [], self::asset_ver('assets/admin.css'));
+        wp_enqueue_script('wpbk-admin', WPBK_URL . 'assets/admin.js', ['jquery'], self::asset_ver('assets/admin.js'), true);
+        wp_localize_script('wpbk-admin', 'WPBK', [
+            'ajax' => admin_url('admin-ajax.php'),
+            'nonce' => wp_create_nonce('wpbk_ajax'),
+            'post' => admin_url('admin-post.php'),
+        ]);
+    }
+
+    private static function guard()
+    {
+        // 不用 check_ajax_referer 的 die('-1')：那样出错只知道「-1」，猜不出原因
+        if (!check_ajax_referer('wpbk_ajax', 'nonce', false)) {
+            wp_send_json_error([
+                'message' => '安全校验失败：nonce 不匹配或会话已过期，请刷新页面重试',
+                'uid' => get_current_user_id(),
+                'cookie' => isset($_COOKIE[LOGGED_IN_COOKIE]) ? 'yes' : 'no',
+            ], 403);
+        }
+        if (!current_user_can(self::CAP)) {
+            wp_send_json_error(['message' => '权限不足'], 403);
+        }
+    }
+
+    public static function render()
+    {
+        if (!current_user_can(self::CAP)) {
+            wp_die('权限不足');
+        }
+        $job = WPBK_Job::get();
+        $history = get_option('wpbk_history', []);
+        $space = WPBK_Util::space();
+        $profiles = WPBK_Scanner::profiles();
+        ?>
+        <div class="wrap wpbk-wrap">
+            <h1>WP 备份工具箱 <span class="wpbk-ver">v<?php echo esc_html(WPBK_VERSION); ?></span></h1>
+            <p class="wpbk-sub">三种模式共用一套引擎：<b>完整备份</b>保母版，<b>精简备份</b>去可重建物，<b>克隆包</b>只留前端真正用到的图。</p>
+
+            <h2 class="nav-tab-wrapper wpbk-tabs">
+                <a href="#wpbk-backup" class="nav-tab nav-tab-active" data-pane="backup">备份</a>
+                <a href="#wpbk-restore" class="nav-tab" data-pane="restore">恢复</a>
+            </h2>
+
+            <div id="wpbk-tab-backup" class="wpbk-pane">
+            <div class="wpbk-grid wpbk-grid-wide">
+                <div class="wpbk-card">
+                    <h2>1. 站点体检</h2>
+                    <p>先算清楚各类文件占多少，再决定砍哪。下面的目录表就是备份范围，勾选即生效。</p>
+                    <button class="button" id="wpbk-scan">开始扫描</button>
+                    <div id="wpbk-scan-result" class="wpbk-result"></div>
+                </div>
+
+                <div class="wpbk-card">
+                    <h2>2. 选择模式</h2>
+                    <?php foreach ($profiles as $key => $p) : ?>
+                        <label class="wpbk-radio">
+                            <input type="radio" name="wpbk-profile" value="<?php echo esc_attr($key); ?>" <?php checked($key, 'slim'); ?>>
+                            <span><b><?php echo esc_html($p['label']); ?></b><em><?php echo esc_html($p['desc']); ?></em></span>
+                        </label>
+                    <?php endforeach; ?>
+                    <p class="wpbk-row">
+                        <label>图片最大边
+                            <select id="wpbk-cap">
+                                <option value="1600">1600px</option>
+                                <option value="1920" selected>1920px</option>
+                                <option value="2560">2560px</option>
+                            </select>
+                        </label>
+                        <span class="wpbk-hint">仅克隆包生效，避免把 2560 大图塞进小包</span>
+                    </p>
+                    <p class="wpbk-row">
+                        <label class="wpbk-check">
+                            <input type="checkbox" id="wpbk-trash">
+                            包含媒体回收站
+                        </label>
+                        <span class="wpbk-hint">Media Cleaner 等插件把「判定未使用」的图移到私有目录；默认不打（可能 2 GB 级），勾上才会进包</span>
+                    </p>
+                    <p class="wpbk-row">
+                        <label class="wpbk-check">
+                            <input type="checkbox" id="wpbk-backups">
+                            包含其他备份包
+                        </label>
+                        <span class="wpbk-hint">wpvivid / All-in-One / UpdraftPlus 等留下的旧备份；默认不打，备份里套备份只会让包体翻倍</span>
+                    </p>
+
+                    <p class="wpbk-hint">备份范围在「站点体检」的目录表里勾选：灰色是必需项（不打包就跑不起来），其余取消即不进包，表尾实时给出合计。</p>
+                    <p class="wpbk-row">
+                        <button class="button button-primary" id="wpbk-start">开始备份</button>
+                        <button class="button" id="wpbk-abort" disabled>中止</button>
+                        <span id="wpbk-start-est" class="wpbk-hint"></span>
+                    </p>
+                    <div class="wpbk-disk">
+                        <p class="wpbk-hint">备份包占用 <?php echo esc_html(WPBK_Util::bytes($space['backups'])); ?>（<?php echo esc_html(count(get_option('wpbk_history', []))); ?> 条历史记录）。本站可用空间请以主机面板为准。</p>
+                    </div>
+                </div>
+            </div>
+
+            <div class="wpbk-card" id="wpbk-progress-card" <?php echo $job ? '' : 'style="display:none"'; ?>>
+                <h2>3. 进度 <span id="wpbk-phase" class="wpbk-phase"><?php echo $job ? esc_html($job['phase']) : ''; ?></span></h2>
+                <div class="wpbk-bar"><div id="wpbk-bar-fill" style="width:<?php echo ($job && $job['phase'] === 'done') ? '100' : '0'; ?>%"></div></div>
+                <p id="wpbk-progress-text" class="wpbk-hint"><?php
+                    if (!$job) {
+                        echo '';
+                    } elseif ($job['phase'] === 'done') {
+                        echo esc_html('上一次备份已完成：' . basename((string) $job['archive']) . ' · ' . WPBK_Util::bytes((int) ($job['archive_bytes'] ?? 0))
+                            . '（数据来自历史记录，点「开始备份」开始新的任务）');
+                    } else {
+                        echo esc_html('上一次任务中断在 ' . $job['phase'] . ' 阶段，点下面的「继续」可接着跑');
+                    }
+                ?></p>
+                <pre id="wpbk-log" class="wpbk-log"></pre>
+                <p class="wpbk-row" id="wpbk-resume-row" <?php echo ($job && $job['phase'] !== 'done') ? '' : 'style="display:none"'; ?>>
+                    <button class="button button-primary" id="wpbk-resume">继续未完成的任务</button>
+                    <button class="button" id="wpbk-abort2">放弃并清理</button>
+                </p>
+            </div>
+
+            <div class="wpbk-card">
+                <h2>4. 历史备份</h2>
+                <?php if (!$history) : ?>
+                    <p class="wpbk-hint">还没有备份。</p>
+                <?php else : ?>
+                    <table class="widefat striped">
+                        <thead><tr><th>文件</th><th>模式</th><th>体积</th><th title="以服务器时钟为准，可能与你的本地时间有时差">时间（服务器）</th><th>操作</th></tr></thead>
+                        <tbody>
+                        <?php foreach ($history as $h) :
+                            $exists = file_exists($h['path']);
+                            $dl = wp_nonce_url(admin_url('admin-post.php?action=wpbk_download&file=' . urlencode($h['file'])), 'wpbk_dl');
+                            $del = wp_nonce_url(admin_url('admin-post.php?action=wpbk_delete&file=' . urlencode($h['file'])), 'wpbk_dl');
+                            ?>
+                            <tr>
+                                <td><code><?php echo esc_html($h['file']); ?></code></td>
+                                <td><?php echo esc_html($profiles[$h['profile']]['label'] ?? $h['profile']); ?></td>
+                                <td><?php echo esc_html(WPBK_Util::bytes($h['size'])); ?></td>
+                                <td><?php echo esc_html(date_i18n('Y-m-d H:i', $h['time'])); ?></td>
+                                <td>
+                                    <?php if ($exists) : ?>
+                                        <a class="button button-small" href="<?php echo esc_url($dl); ?>">下载</a>
+                                        <button class="button button-small wpbk-verify" data-file="<?php echo esc_attr($h['file']); ?>">校验</button>
+                                        <button class="button button-small wpbk-restore-pick" data-file="<?php echo esc_attr($h['file']); ?>">恢复</button>
+                                        <a class="button button-small wpbk-danger" href="<?php echo esc_url($del); ?>" onclick="return confirm('确认删除这个备份包？')">删除</a>
+                                    <?php else : ?>
+                                        <span class="wpbk-hint">文件已被移动或删除</span>
+                                    <?php endif; ?>
+                                </td>
+                            </tr>
+                        <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                <?php endif; ?>
+            </div>
+            </div><!-- /tab-backup -->
+
+            <div id="wpbk-tab-restore" class="wpbk-pane" style="display:none">
+            <div class="wpbk-grid wpbk-grid-wide">
+            <div class="wpbk-card" id="wpbk-restore-card">
+                <h2>1. 恢复</h2>
+                <p class="wpbk-hint wpbk-err">恢复会覆盖本站现有文件和数据库，不可撤销。开始前请把当前站的备份包下载到本地留底。</p>
+                <p class="wpbk-row">
+                    <label for="wpbk-restore-file"><b>选择站上备份</b></label>
+                    <select id="wpbk-restore-file">
+                        <option value="">— 选择要恢复的包 —</option>
+                        <?php foreach ($history as $h) : ?>
+                            <?php if (file_exists($h['path'])) : ?>
+                                <option value="<?php echo esc_attr($h['file']); ?>">
+                                    <?php echo esc_html($h['file'] . ' · ' . WPBK_Util::bytes($h['size']) . ' · ' . date_i18n('m-d H:i', $h['time'])); ?>
+                                </option>
+                            <?php endif; ?>
+                        <?php endforeach; ?>
+                    </select>
+                </p>
+                <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" enctype="multipart/form-data" class="wpbk-row" id="wpbk-upload-form">
+                    <input type="hidden" name="action" value="wpbk_upload">
+                    <input type="hidden" name="file" value="<?php echo esc_attr(basename((string) ($_GET['wpbk_file'] ?? ''))); ?>">
+                    <?php wp_nonce_field('wpbk_upload'); ?>
+                    <label for="wpbk-upload"><b>或上传备份包</b></label>
+                    <input type="file" id="wpbk-upload" name="zip" accept=".zip">
+                    <button class="button" type="submit" id="wpbk-upload-go">上传</button>
+                    <span class="wpbk-hint">上传后会出现在上面的列表里</span>
+                </form>
+                <div id="wpbk-up-progress" style="display:none">
+                    <div class="wpbk-bar"><div id="wpbk-up-fill" style="width:0%"></div></div>
+                    <p id="wpbk-up-text" class="wpbk-hint"></p>
+                </div>
+                <p class="wpbk-row wpbk-ropts">
+                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-files" checked> 恢复文件</label>
+                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-db" checked> 恢复数据库</label>
+                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-config"> 恢复 wp-config.php</label>
+                </p>
+                <p class="wpbk-hint">默认不动 <code>wp-config.php</code>：它存的是本站数据库账号，换站恢复时用旧的会连不上库。</p>
+                <p class="wpbk-row">
+                    <button class="button button-primary" id="wpbk-restore-go">开始恢复</button>
+                    <button class="button" id="wpbk-restore-abort" disabled>中止恢复</button>
+                    <span id="wpbk-restore-est" class="wpbk-hint"></span>
+                </p>
+                <div id="wpbk-restore-progress" style="display:none">
+                    <div class="wpbk-bar"><div id="wpbk-r-bar" style="width:0%"></div></div>
+                    <p id="wpbk-r-text" class="wpbk-hint"></p>
+                    <pre id="wpbk-r-log" class="wpbk-log"></pre>
+                </div>
+            </div>
+
+            <div class="wpbk-card">
+                <h2>2. 恢复后工具</h2>
+                <p>克隆包恢复后，必须修剪附件元数据，否则页面 srcset 会继续请求不存在的尺寸（404 但版面不塌）。</p>
+                <p class="wpbk-row">
+                    <button class="button" id="wpbk-prune">修剪附件元数据</button>
+                    <span class="wpbk-hint">只改 <code>_wp_attachment_metadata</code>，不动图片文件</span>
+                </p>
+                <div id="wpbk-prune-result" class="wpbk-result"></div>
+            </div>
+            </div><!-- /grid -->
+            </div><!-- /tab-restore -->
+        </div>
+        <?php
+    }
+
+    // ---------- AJAX ----------
+
+    public static function ajax_scan()
+    {
+        self::guard();
+        WPBK_Scanner::$include_trash = !empty($_POST['trash']);
+        WPBK_Scanner::$include_backups = !empty($_POST['backups']);
+        // 自选目录：界面按当前模式的规则渲染勾选状态，所以要知道用户选了哪个模式
+        $cur = sanitize_key($_POST['profile'] ?? 'slim');
+        if (!isset(WPBK_Scanner::profiles()[$cur])) {
+            $cur = 'slim';
+        }
+        $cap = (int) ($_POST['cap'] ?? 1920);
+        $out = [];
+        // 克隆包只认「前端真实引用」清单，没有清单就没有数字，不能拿 2 个文件糊弄人
+        $hcache = WPBK_Harvester::cached($cap);
+        foreach (WPBK_Scanner::profiles() as $key => $p) {
+            if ($key === 'clone' && !$hcache) {
+                $out[$key] = [
+                    'label' => $p['label'],
+                    'desc' => $p['desc'],
+                    'files' => null,
+                    'bytes' => null,
+                    'human' => null,
+                    'packed_human' => null,
+                    'pending' => true,
+                    'by_type' => [],
+                ];
+                continue;
+            }
+            $est = WPBK_Scanner::estimate($key, $key === 'clone' ? $hcache['keep'] : null);
+            $out[$key] = [
+                'label' => $p['label'],
+                'desc' => $p['desc'],
+                'files' => $est['count'],
+                'bytes' => $est['bytes'],
+                'human' => WPBK_Util::bytes($est['bytes']),
+                'packed' => $est['packed'],
+                'packed_human' => WPBK_Util::bytes($est['packed']),
+                'by_type' => $est['by_type'],
+                'top_dirs' => $est['top_dirs'],
+                'dirs' => $est['dirs'],
+                'trash' => $est['trash'],
+                'trash_human' => WPBK_Util::bytes($est['trash']['bytes']),
+                'oldbackup' => $est['oldbackup'],
+                'oldbackup_human' => WPBK_Util::bytes($est['oldbackup']['bytes']),
+            ];
+        }
+        // 数据库体量（估算：information_schema）
+        global $wpdb;
+        $db = $wpdb->get_var("SELECT ROUND(SUM(data_length+index_length)) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()");
+        // 目录选择表：按当前模式口径（克隆未采集时退回完整口径）
+        $src = isset($out[$cur]) && !empty($out[$cur]['dirs']) ? $cur : 'full';
+        wp_send_json_success([
+            'profiles' => $out,
+            'scope_from' => $src,
+            'dirs' => $out[$src]['dirs'] ?? [],
+            'db' => (int) $db,
+            'cap' => $cap,
+            'harvest' => $hcache ? [
+                'time' => (int) $hcache['time'],
+                'time_human' => date_i18n('Y-m-d H:i', (int) $hcache['time']) . '（服务器时间）',
+                'pages' => (int) ($hcache['pages'] ?? 0),
+                'refs' => (int) ($hcache['refs'] ?? 0),
+                'picked' => (int) ($hcache['stats']['picked'] ?? 0),
+            ] : null,
+        ]);
+    }
+
+    /** 只做采集测算，不写包 */
+    public static function ajax_measure_start()
+    {
+        self::guard();
+        $cap = (int) ($_POST['cap'] ?? 1920);
+        $h = new WPBK_Harvester($cap);
+        $h->reset();
+        WPBK_Harvester::clear_cache();
+        update_option('wpbk_measure', ['cap' => $cap, 'time' => time(), 'started' => 0], false);
+        wp_send_json_success(['started' => true]);
+    }
+
+    public static function ajax_measure_step()
+    {
+        self::guard();
+        $m = get_option('wpbk_measure');
+        if (!is_array($m)) {
+            wp_send_json_error(['message' => '没有进行中的采集']);
+        }
+        $h = new WPBK_Harvester((int) $m['cap']);
+        $r = $h->harvest(6, 8.0);
+        if (!empty($r['error'])) {
+            delete_option('wpbk_measure');
+            WPBK_Util::log('采集中断：' . $r['error']);
+            wp_send_json_error(['message' => $r['error']]);
+        }
+        if (empty($r['done'])) {
+            wp_send_json_success([
+                'done' => false,
+                'progress' => (int) ($r['progress'] ?? 0),
+                'pages' => (int) ($r['pages'] ?? 0),
+                'refs' => (int) ($r['refs'] ?? 0),
+            ]);
+        }
+        $built = $h->build_keep_set();
+        $h->cache($built, ['pages' => (int) $r['pages'], 'refs' => (int) $r['refs']]);
+        delete_option('wpbk_measure');
+        $est = WPBK_Scanner::estimate('clone', $built['keep']);
+        WPBK_Util::log(sprintf(
+            '克隆包测算：%d 页 / %d 引用 → 保留 %d 张图，包体 %s',
+            (int) $r['pages'],
+            (int) $r['refs'],
+            (int) $built['stats']['picked'],
+            WPBK_Util::bytes($est['bytes'])
+        ));
+        wp_send_json_success([
+            'done' => true,
+            'files' => $est['count'],
+            'bytes' => $est['bytes'],
+            'human' => WPBK_Util::bytes($est['bytes']),
+            'packed' => $est['packed'],
+            'packed_human' => WPBK_Util::bytes($est['packed']),
+            'pages' => (int) $r['pages'],
+            'refs' => (int) $r['refs'],
+            'picked' => (int) $built['stats']['picked'],
+            'dropped' => (int) $built['stats']['dropped'],
+            'image_bytes' => WPBK_Util::bytes($built['stats']['bytes']),
+        ]);
+    }
+
+    public static function ajax_harvest_clear()
+    {
+        self::guard();
+        WPBK_Harvester::clear_cache();
+        (new WPBK_Harvester())->reset();
+        delete_option('wpbk_measure');
+        wp_send_json_success(['cleared' => true]);
+    }
+
+    public static function ajax_start()
+    {
+        self::guard();
+        $profile = sanitize_key($_POST['profile'] ?? 'slim');
+        if (!isset(WPBK_Scanner::profiles()[$profile])) {
+            wp_send_json_error(['message' => '未知模式']);
+        }
+        $cap = (int) ($_POST['cap'] ?? 1920);
+        // 恢复在跑时不许开备份：两边同时写文件会互相打架
+        $rs = WPBK_Restore::get();
+        if ($rs && in_array($rs['phase'] ?? '', ['files', 'db', 'finalize'], true)) {
+            wp_send_json_error(['message' => '正在恢复，先等恢复结束或中止']);
+        }
+        // pick_mode=custom 时按 pick[] 白名单打包；缺省 all = 按模式规则全站打包
+        $mode = sanitize_key($_POST['pick_mode'] ?? 'all');
+        $pick = null;
+        if ($mode === 'custom') {
+            $raw = isset($_POST['pick']) ? (array) $_POST['pick'] : [];
+            $pick = [];
+            foreach ($raw as $p) {
+                $p = trim(sanitize_text_field((string) $p), '/');
+                if ($p !== '' && strpos($p, '..') === false) {
+                    $pick[] = $p;
+                }
+            }
+        }
+        WPBK_Job::clear();
+        $job = WPBK_Job::start($profile, $cap, !empty($_POST['trash']), $pick, !empty($_POST['backups']));
+        if (is_wp_error($job)) {
+            wp_send_json_error(['message' => $job->get_error_message()]);
+        }
+        wp_send_json_success(WPBK_Job::status($job));
+    }
+
+    public static function ajax_step()
+    {
+        self::guard();
+        wp_send_json_success(WPBK_Job::step(12.0));
+    }
+
+    public static function ajax_status()
+    {
+        self::guard();
+        $job = WPBK_Job::get();
+        if (!$job) {
+            wp_send_json_success(['phase' => 'none']);
+        }
+        wp_send_json_success(WPBK_Job::status($job));
+    }
+
+    public static function ajax_abort()
+    {
+        self::guard();
+        WPBK_Job::abort();
+        wp_send_json_success(['phase' => 'aborted']);
+    }
+
+    // ---------- 恢复 ----------
+
+    public static function ajax_restore_start()
+    {
+        self::guard();
+        $path = self::safe_path(sanitize_file_name($_POST['file'] ?? ''));
+        if (!$path) {
+            wp_send_json_error(['message' => '找不到这个备份包（可能已被删除）']);
+        }
+        $opts = [
+            'files' => !empty($_POST['files']),
+            'db' => !empty($_POST['db']),
+            'config' => !empty($_POST['config']),
+        ];
+        if (!$opts['files'] && !$opts['db']) {
+            wp_send_json_error(['message' => '至少勾选「恢复文件」或「恢复数据库」']);
+        }
+        WPBK_Restore::clear();
+        $s = WPBK_Restore::start($path, $opts);
+        if (is_wp_error($s)) {
+            wp_send_json_error(['message' => $s->get_error_message()]);
+        }
+        wp_send_json_success(WPBK_Restore::status($s));
+    }
+
+    public static function ajax_restore_step()
+    {
+        self::guard();
+        // 导库可能很慢，放宽单步预算，前端仍按秒轮询
+        wp_send_json_success(WPBK_Restore::step(10.0));
+    }
+
+    public static function ajax_restore_status()
+    {
+        self::guard();
+        $s = WPBK_Restore::get();
+        wp_send_json_success($s ? WPBK_Restore::status($s) : ['phase' => 'none']);
+    }
+
+    public static function ajax_restore_abort()
+    {
+        self::guard();
+        WPBK_Restore::abort();
+        wp_send_json_success(['phase' => 'aborted']);
+    }
+
+    /** 上传恢复包：落到备份目录并登记历史，方便列表里直接选 */
+    public static function upload()
+    {
+        if (!current_user_can(self::CAP)) {
+            wp_die('权限不足');
+        }
+        check_admin_referer('wpbk_upload');
+        if (empty($_FILES['zip']['tmp_name']) || !is_uploaded_file($_FILES['zip']['tmp_name'])) {
+            wp_die('没收到文件。若包很大，可能是主机上传上限（upload_max_filesize = ' . esc_html(ini_get('upload_max_filesize')) . '、post_max_size = ' . esc_html(ini_get('post_max_size')) . '）挡住了，改用主机面板/FTP 上传到 wp-content/uploads/wpbk-backups/ 后再来列表选。');
+        }
+        $name = sanitize_file_name(wp_unslash($_FILES['zip']['name'] ?? 'restore.zip'));
+        if (!preg_match('/\.zip$/i', $name)) {
+            $name .= '.zip';
+        }
+        $dest = WPBK_Util::ensure_backup_dir() . '/' . $name;
+        if (!move_uploaded_file($_FILES['zip']['tmp_name'], $dest)) {
+            wp_die('保存上传文件失败，检查 wp-content/uploads 是否可写');
+        }
+        $m = WPBK_Restore::manifest($dest);
+        if (!$m) {
+            @unlink($dest);
+            wp_die('这不是本插件生成的备份包（缺 manifest.json）');
+        }
+        $hist = get_option('wpbk_history', []);
+        $hist = array_values(array_filter($hist, function ($h) use ($name) {
+            return $h['file'] !== $name;
+        }));
+        array_unshift($hist, [
+            'file' => $name,
+            'path' => $dest,
+            'profile' => (string) ($m['profile'] ?? 'unknown'),
+            'size' => (int) filesize($dest),
+            'time' => time(),
+            'files' => count((array) ($m['files'] ?? [])),
+            'db' => $m['db'] ?? [],
+        ]);
+        update_option('wpbk_history', array_slice($hist, 0, 10), false);
+        wp_safe_redirect(admin_url('admin.php?page=wpbk&wpbk_file=' . urlencode($name) . '#wpbk-restore-card'));
+        exit;
+    }
+
+    /** 修剪附件元数据：删掉指向不存在文件的 sizes */
+    public static function ajax_prune()
+    {
+        self::guard();
+        global $wpdb;
+        $ids = $wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE post_type='attachment' LIMIT 2000");
+        $fixed = 0;
+        $dropped = 0;
+        foreach ($ids as $id) {
+            $raw = get_post_meta($id, '_wp_attachment_metadata', true);
+            if (!is_array($raw) || empty($raw['file'])) {
+                continue;
+            }
+            $dir = dirname($raw['file']);
+            $dir = ($dir === '.' ? '' : $dir . '/');
+            $changed = false;
+            foreach ((array) ($raw['sizes'] ?? []) as $k => $sz) {
+                if (empty($sz['file']) || !file_exists(WPBK_Util::uploads_dir() . '/' . $dir . $sz['file'])) {
+                    unset($raw['sizes'][$k]);
+                    $dropped++;
+                    $changed = true;
+                }
+            }
+            if (!file_exists(WPBK_Util::uploads_dir() . '/' . $raw['file'])) {
+                // 主文件没了，但还有可用的尺寸：把最小的那个提上来当主文件
+                $cand = null;
+                foreach ((array) ($raw['sizes'] ?? []) as $sz) {
+                    if ($cand === null || $sz['width'] < $cand['width']) {
+                        $cand = $sz;
+                    }
+                }
+                if ($cand) {
+                    $raw['file'] = $dir . $cand['file'];
+                    $raw['width'] = $cand['width'];
+                    $raw['height'] = $cand['height'];
+                    $changed = true;
+                }
+            }
+            if ($changed) {
+                update_post_meta($id, '_wp_attachment_metadata', $raw);
+                $fixed++;
+            }
+        }
+        wp_send_json_success([
+            'checked' => count($ids),
+            'fixed' => $fixed,
+            'dropped_sizes' => $dropped,
+            'message' => "检查 {$ids} 个附件，修正 {$fixed} 个，删除 {$dropped} 条失效尺寸记录。",
+        ]);
+    }
+
+    public static function ajax_verify()
+    {
+        self::guard();
+        $file = sanitize_file_name($_POST['file'] ?? '');
+        $path = WPBK_BACKUP_DIR . '/' . $file;
+        if (!$file || !is_file($path)) {
+            wp_send_json_error(['message' => '找不到备份文件']);
+        }
+        $entries = WPBK_Archiver::list_entries($path);
+        $manifest = json_decode((string) WPBK_Archiver::read_entry($path, 'manifest.json'), true);
+        $missing = [];
+        $names = [];
+        if (is_array($manifest) && !empty($manifest['files'])) {
+            foreach ($manifest['files'] as $f) {
+                $names[$f['p']] = ($f['s'] ?? 0);
+            }
+            $have = [];
+            foreach ($entries as $e) {
+                $have[$e['name']] = $e['size'];
+            }
+            foreach ($names as $n => $size) {
+                if (!isset($have[$n]) || (int) $have[$n] !== (int) $size) {
+                    $missing[] = $n;
+                }
+            }
+        }
+        wp_send_json_success([
+            'entries' => count($entries),
+            'manifest' => $manifest ? [
+                'profile' => $manifest['profile'] ?? '?',
+                'created' => $manifest['created'] ?? '?',
+                'files' => $manifest['counts']['files'] ?? count($entries),
+                'bytes' => WPBK_Util::bytes($manifest['counts']['bytes'] ?? 0),
+                'notes' => $manifest['notes'] ?? [],
+                'harvest' => $manifest['harvest'] ?? null,
+                'scope' => $manifest['scope'] ?? null,
+                'dirs' => self::dir_rollup($manifest['files'] ?? []),
+            ] : null,
+            'missing' => array_slice($missing, 0, 20),
+            'missing_count' => count($missing),
+        ]);
+    }
+
+    /** 按目录聚合包内条目，让用户能自证「自选目录」是否生效 */
+    private static function dir_rollup(array $files)
+    {
+        $out = [];
+        foreach ($files as $f) {
+            $p = (string) ($f['p'] ?? '');
+            if ($p === '') {
+                continue;
+            }
+            $k = WPBK_Scanner::bucket($p);
+            if (!isset($out[$k])) {
+                $out[$k] = ['count' => 0, 'bytes' => 0];
+            }
+            $out[$k]['count']++;
+            $out[$k]['bytes'] += (int) ($f['s'] ?? 0);
+        }
+        uasort($out, function ($a, $b) {
+            return $b['bytes'] <=> $a['bytes'];
+        });
+        foreach ($out as $k => $v) {
+            $out[$k]['human'] = WPBK_Util::bytes($v['bytes']);
+        }
+        return $out;
+    }
+
+    // ---------- 下载 / 删除 ----------
+
+    private static function safe_path($file)
+    {
+        $file = sanitize_file_name($file);
+        $path = realpath(WPBK_BACKUP_DIR . '/' . $file);
+        $base = realpath(WPBK_BACKUP_DIR);
+        if (!$path || !$base || strpos($path, $base) !== 0 || !is_file($path)) {
+            return null;
+        }
+        return $path;
+    }
+
+    public static function download()
+    {
+        if (!current_user_can(self::CAP)) {
+            wp_die('权限不足');
+        }
+        check_admin_referer('wpbk_dl');
+        $path = self::safe_path($_GET['file'] ?? '');
+        if (!$path) {
+            wp_die('文件不存在');
+        }
+        $size = (int) filesize($path);
+        if ($size <= 0) {
+            wp_die('备份文件是空的');
+        }
+
+        // 支持 Range：断点续传，也让 CDN 网关不至于一口气等整包
+        $start = 0;
+        $end = $size - 1;
+        $range = $_SERVER['HTTP_RANGE'] ?? '';
+        if ($range && preg_match('/bytes=(\d*)-(\d*)/', $range, $m)) {
+            if ($m[1] !== '') {
+                $start = (int) $m[1];
+            }
+            if ($m[2] !== '') {
+                $end = min((int) $m[2], $size - 1);
+            }
+            if ($start > $end || $start >= $size) {
+                header('HTTP/1.1 416 Range Not Satisfiable');
+                header('Content-Range: bytes */' . $size);
+                exit;
+            }
+            header('HTTP/1.1 206 Partial Content');
+            header('Content-Range: bytes ' . $start . '-' . $end . '/' . $size);
+        }
+        $len = $end - $start + 1;
+
+        while (ob_get_level()) {
+            ob_end_clean();  // 任何缓冲都会让 Content-Length 对不上，大文件必断
+        }
+        nocache_headers();
+        header('Content-Type: application/octet-stream');
+        header('Content-Disposition: attachment; filename="' . basename($path) . '"');
+        header('Content-Length: ' . $len);
+        header('Accept-Ranges: bytes');
+        header('X-Content-Type-Options: nosniff');
+
+        @set_time_limit(0);
+        $fh = fopen($path, 'rb');
+        if (!$fh) {
+            exit;
+        }
+        fseek($fh, $start);
+        $left = $len;
+        while ($left > 0 && !feof($fh)) {
+            $buf = fread($fh, min(1048576, $left));
+            if ($buf === false || $buf === '') {
+                break;
+            }
+            echo $buf;
+            flush();
+            $left -= strlen($buf);
+            if (connection_aborted()) {
+                break;
+            }
+        }
+        fclose($fh);
+        exit;
+    }
+
+    public static function delete_file()
+    {
+        if (!current_user_can(self::CAP)) {
+            wp_die('权限不足');
+        }
+        check_admin_referer('wpbk_dl');
+        $path = self::safe_path($_GET['file'] ?? '');
+        if ($path) {
+            @unlink($path);
+            $hist = get_option('wpbk_history', []);
+            $hist = array_values(array_filter($hist, function ($h) use ($path) {
+                return $h['path'] !== $path;
+            }));
+            update_option('wpbk_history', $hist, false);
+        }
+        wp_safe_redirect(admin_url('admin.php?page=wpbk'));
+        exit;
+    }
+}

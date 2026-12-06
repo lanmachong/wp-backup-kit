@@ -1,0 +1,16 @@
+# 站点凭据 / 内部脚本，禁止入库
+_lab/
+_tools/
+.workbuddy/
+desktop.ini
+
+# 备份样本与产物
+*.zip
+*.tar.gz
+*.sql
+*.gz
+
+# 依赖与系统文件
+node_modules/
+.DS_Store
+Thumbs.db
