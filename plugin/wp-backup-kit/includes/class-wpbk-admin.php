@@ -503,12 +503,25 @@ class WPBK_Admin
     /** 上传恢复包：落到备份目录并登记历史，方便列表里直接选 */
     public static function upload()
     {
+        // XHR 上传：任何失败都以 JSON 回给前端，前端把真实原因亮出来，不再靠跳转 URL 猜结果
+        $is_xhr = !empty($_POST['xhr']);
+        $fail = function ($msg) use ($is_xhr) {
+            if ($is_xhr) {
+                wp_send_json_error(['message' => $msg]);
+            }
+            wp_die($msg);
+        };
         if (!current_user_can(self::CAP)) {
-            wp_die('权限不足');
+            $fail('权限不足');
         }
-        check_admin_referer('wpbk_upload');
+        // nonce 不过关多半是包太大把 POST 截断了（连 nonce 一起丢）
+        if (!isset($_POST['_wpnonce']) || !wp_verify_nonce($_POST['_wpnonce'], 'wpbk_upload')) {
+            $fail('安全校验没通过。若包很大，多半是超过主机 post_max_size = ' . esc_html(ini_get('post_max_size'))
+                . '，整个请求被丢弃了。改用主机面板/FTP 上传到 wp-content/uploads/wpbk-backups/ 后刷新页面即可出现在列表里。');
+        }
         if (empty($_FILES['zip']['tmp_name']) || !is_uploaded_file($_FILES['zip']['tmp_name'])) {
-            wp_die('没收到文件。若包很大，可能是主机上传上限（upload_max_filesize = ' . esc_html(ini_get('upload_max_filesize')) . '、post_max_size = ' . esc_html(ini_get('post_max_size')) . '）挡住了，改用主机面板/FTP 上传到 wp-content/uploads/wpbk-backups/ 后再来列表选。');
+            $fail('没收到文件。可能是超过主机上传上限（upload_max_filesize = ' . esc_html(ini_get('upload_max_filesize'))
+                . '、post_max_size = ' . esc_html(ini_get('post_max_size')) . '），改用主机面板/FTP 上传到 wp-content/uploads/wpbk-backups/ 后刷新页面即可出现在列表里。');
         }
         $name = sanitize_file_name(wp_unslash($_FILES['zip']['name'] ?? 'restore.zip'));
         if (!preg_match('/\.zip$/i', $name)) {
@@ -516,12 +529,12 @@ class WPBK_Admin
         }
         $dest = WPBK_Util::ensure_backup_dir() . '/' . $name;
         if (!move_uploaded_file($_FILES['zip']['tmp_name'], $dest)) {
-            wp_die('保存上传文件失败，检查 wp-content/uploads 是否可写');
+            $fail('保存上传文件失败，检查 wp-content/uploads 是否可写');
         }
         $m = WPBK_Restore::manifest($dest);
         if (!$m) {
             @unlink($dest);
-            wp_die('这不是本插件生成的备份包（缺 manifest.json）');
+            $fail('这不是本插件生成的备份包（缺 manifest.json）');
         }
         $hist = get_option('wpbk_history', []);
         $hist = array_values(array_filter($hist, function ($h) use ($name) {
@@ -537,6 +550,14 @@ class WPBK_Admin
             'db' => $m['db'] ?? [],
         ]);
         update_option('wpbk_history', array_slice($hist, 0, 10), false);
+        if ($is_xhr) {
+            wp_send_json_success([
+                'file' => $name,
+                'size' => (int) filesize($dest),
+                'profile' => (string) ($m['profile'] ?? 'unknown'),
+                'human' => WPBK_Util::bytes((int) filesize($dest)),
+            ]);
+        }
         wp_safe_redirect(admin_url('admin.php?page=wpbk&wpbk_file=' . urlencode($name) . '#wpbk-restore-card'));
         exit;
     }

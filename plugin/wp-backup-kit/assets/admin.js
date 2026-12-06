@@ -493,7 +493,7 @@
     openTab($(this).data('pane'));
   });
 
-  // 上传备份包：XHR 带进度条（form 原生提交会整页跳转、大包无反馈）
+  // 上传备份包：XHR 带进度条；服务端以 JSON 回结果，失败原因直接亮出来
   $('#wpbk-upload-form').on('submit', function (e) {
     e.preventDefault();
     const input = document.getElementById('wpbk-upload');
@@ -503,6 +503,8 @@
       return;
     }
     const btn = $('#wpbk-upload-go').prop('disabled', true).text('上传中…');
+    const fd = new FormData(this);
+    fd.set('xhr', '1');
     $('#wpbk-up-fill').css('width', '0%');
     $('#wpbk-up-text').text('0%');
     $('#wpbk-up-progress').show();
@@ -513,33 +515,47 @@
       if (ev.lengthComputable) {
         const pct = Math.round(ev.loaded / ev.total * 100);
         $('#wpbk-up-fill').css('width', pct + '%');
-        $('#wpbk-up-text').text(pct + '%（' + human(ev.loaded) + ' / ' + human(ev.total) + '），大包主机要处理一会儿…');
+        // 100% 只代表浏览器交完货；服务器还要落盘/校验，文案要跟上
+        $('#wpbk-up-text').text(pct >= 100 ? '已传完，服务器处理中（落盘 + 校验 manifest）…'
+          : pct + '%（' + human(ev.loaded) + ' / ' + human(ev.total) + '）');
       }
     };
+    let resp = null;
     xhr.onload = function () {
-      const ok = xhr.status === 200 && (xhr.responseURL || '').indexOf('wpbk_file=') >= 0;
-      if (ok) {
+      try { resp = JSON.parse(xhr.responseText); } catch (err) { resp = null; }
+      if (resp && resp.success) {
         $('#wpbk-up-fill').css('width', '100%');
-        $('#wpbk-up-text').text('上传完成，刷新列表…');
-        location.reload();
+        $('#wpbk-up-text').text('上传完成：' + resp.data.file + ' · ' + resp.data.human);
+        // 动态把新包插进下拉框，不用整页刷新
+        const $sel = $('#wpbk-restore-file');
+        const f = resp.data.file;
+        if (!$sel.find('option[value="' + f + '"]').length) {
+          const label = f + ' · ' + resp.data.human;
+          const $opt = $('<option></option>').val(f).text(label).attr('value', f);
+          $sel.prepend($opt);
+        }
+        $sel.val(f).trigger('change');
+        btn.prop('disabled', false).text('上传');
         return;
       }
       btn.prop('disabled', false).text('上传');
-      let msg = '上传失败';
-      if (xhr.status === 0) {
-        msg = '上传被中断（可能是主机 post_max_size 限制或网络断开）';
-      } else {
-        const t = String(xhr.responseText || '');
-        const m = t.match(/<p>([^<]{5,300})<\/p>/);
-        if (m) msg = m[1];
+      let msg = (resp && resp.data && resp.data.message) ? resp.data.message : '';
+      if (!msg) {
+        if (xhr.status === 413) msg = '请求实体过大，超过主机的 post_max_size / web 服务器限制';
+        else if (xhr.status === 0) msg = '上传被中断（网络断开或服务器超时）';
+        else {
+          const m = String(xhr.responseText || '').match(/<p>([^<]{5,300})<\/p>/);
+          msg = m ? m[1] : '上传失败（HTTP ' + xhr.status + '）';
+        }
       }
       $('#wpbk-up-text').html('<span class="wpbk-err">' + msg + '</span>');
+      // 文件保留在输入框里，修好环境直接再点「上传」即可，不用重新选
     };
     xhr.onerror = function () {
       btn.prop('disabled', false).text('上传');
-      $('#wpbk-up-text').text('网络错误，上传未完成');
+      $('#wpbk-up-text').text('网络错误，上传未完成。文件已保留，可直接重试');
     };
-    xhr.send(new FormData(this));
+    xhr.send(fd);
   });
 
   // 上传后回跳：自动选中刚上传的包
