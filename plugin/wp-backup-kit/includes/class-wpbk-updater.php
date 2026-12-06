@@ -94,6 +94,12 @@ class WPBK_Updater
             'package' => $rel['package'],
             'requires_php' => '7.4',
             'tested' => '6.8',
+            // 非 .org 插件的图标只能从这里带上，更新提示行才会显示 logo
+            'icons' => [
+                'svg' => WPBK_URL . 'assets/icon.svg',
+                '2x' => WPBK_URL . 'assets/icon.svg',
+                '1x' => WPBK_URL . 'assets/icon.svg',
+            ],
         ];
         return $transient;
     }
@@ -114,6 +120,11 @@ class WPBK_Updater
             'version' => $rel['version'],
             'download_link' => $rel['package'],
             'homepage' => 'https://github.com/' . self::REPO,
+            'icons' => [
+                'svg' => WPBK_URL . 'assets/icon.svg',
+                '2x' => WPBK_URL . 'assets/icon.svg',
+                '1x' => WPBK_URL . 'assets/icon.svg',
+            ],
             'sections' => [
                 'description' => '三种模式（完整 / 精简 / 克隆）共用一套流式引擎，支持目录自选与一键恢复。',
                 'changelog' => '<pre>' . esc_html($rel['notes']) . '</pre>',

@@ -78,7 +78,7 @@ class WPBK_Admin
         $profiles = WPBK_Scanner::profiles();
         ?>
         <div class="wrap wpbk-wrap">
-            <h1>WP 备份工具箱 <span class="wpbk-ver">v<?php echo esc_html(WPBK_VERSION); ?></span>
+            <h1><img src="<?php echo esc_url(WPBK_URL . 'assets/icon.svg'); ?>" alt="" style="width:36px;height:36px;vertical-align:-9px;border-radius:8px"> WP 备份工具箱 <span class="wpbk-ver">v<?php echo esc_html(WPBK_VERSION); ?></span>
                 <button class="button button-small" id="wpbk-check-update">检查更新</button>
                 <span id="wpbk-update-note" class="wpbk-hint"></span>
             </h1>
