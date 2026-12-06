@@ -103,6 +103,10 @@ wp-content/...     按模式选出的文件
 
 ## 更新记录
 
+**0.1.25**（修复一键更新 500）
+
+- 修复：面板「一键更新」触发 500 致命错误——缺 wp-admin/includes/file.php 等 include（download_url / WP_Filesystem 在其中）。补齐后一键更新可用。
+
 **0.1.24**（logo）
 
 - 设计插件 logo：蓝底盾牌 + 备份循环箭头，盾沿趴着一只打瞌睡的懒码虫（橙色）。
