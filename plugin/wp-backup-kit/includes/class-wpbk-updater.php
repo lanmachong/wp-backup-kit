@@ -27,7 +27,8 @@ class WPBK_Updater
     {
         if (!$force) {
             $c = get_transient('wpbk_gh_release');
-            if (is_array($c)) {
+            // 缓存带生成时的插件版本：升级后自动失效，不残留旧版本号
+            if (is_array($c) && ($c['for'] ?? '') === WPBK_VERSION) {
                 return $c;
             }
         }
@@ -57,8 +58,9 @@ class WPBK_Updater
             'url' => (string) $d['html_url'],
             'package' => $package,
             'notes' => (string) ($d['body'] ?? ''),
+            'for' => WPBK_VERSION,
         ];
-        set_transient('wpbk_gh_release', $c, 12 * HOUR_IN_SECONDS);
+        set_transient('wpbk_gh_release', $c, 6 * HOUR_IN_SECONDS);
         return $c;
     }
 
@@ -139,6 +141,10 @@ class WPBK_Updater
     {
         WPBK_Admin::guard();
         [$has, $ver, $rel] = self::compare(true);
+        if ($has) {
+            // 立刻刷新 WP 的更新状态：否则插件页要等 WP 自己的 12 小时 cron 才出现「有更新」提示
+            delete_site_transient('update_plugins');
+        }
         wp_send_json_success([
             'installed' => WPBK_VERSION,
             'latest' => $ver,
