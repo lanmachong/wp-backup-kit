@@ -543,6 +543,13 @@
       if (!msg) {
         if (xhr.status === 413) msg = '请求实体过大，超过主机的 post_max_size / web 服务器限制';
         else if (xhr.status === 0) msg = '上传被中断（网络断开或服务器超时）';
+        // 裸 403/404：请求没到 PHP 就被主机防火墙拦了（备份包含 PHP 源码，常被 WAF 误判为可疑上传）
+        else if (xhr.status === 403 || xhr.status === 404) {
+          msg = '被主机的安全防火墙（WAF）拦截了（HTTP ' + xhr.status + '）：备份包里有 PHP 源码，'
+            + '容易触发主机的上传拦截规则。两个办法：'
+            + '① 用 hPanel 文件管理器或 FTP 把包传到 wp-content/uploads/wpbk-backups/ 后刷新本页；'
+            + '② 找主机客服把 wp-content/uploads/wpbk-backups/ 的上传加入白名单（临时关闭 ModSecurity 也行）。';
+        }
         else {
           const m = String(xhr.responseText || '').match(/<p>([^<]{5,300})<\/p>/);
           msg = m ? m[1] : '上传失败（HTTP ' + xhr.status + '）';

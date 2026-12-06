@@ -3,7 +3,7 @@
  * Plugin Name: WP 备份工具箱
  * Plugin URI:  https://github.com/
  * Description: 体积小、速度快、引用不断链的 WordPress 备份工具。三种模式：完整备份 / 精简备份 / 克隆包。
- * Version:     0.1.19
+ * Version:     0.1.20
  * Author:      懒码虫
  * License:     GPL-2.0-or-later
  * Text Domain: wp-backup-kit
@@ -13,7 +13,7 @@
 
 defined('ABSPATH') || exit;
 
-define('WPBK_VERSION', '0.1.19');
+define('WPBK_VERSION', '0.1.20');
 define('WPBK_FILE', __FILE__);
 define('WPBK_DIR', plugin_dir_path(__FILE__));
 define('WPBK_URL', plugin_dir_url(__FILE__));
