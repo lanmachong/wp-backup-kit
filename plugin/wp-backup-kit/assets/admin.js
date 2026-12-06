@@ -697,11 +697,29 @@
           return;
         }
         $('#wpbk-update-note').html(d.has_update
-          ? '新版本 <b>v' + d.latest + '</b> 可用，去 <a href="' + (WPBK.admin || '') + 'plugins.php">插件页</a> 一键更新（当前 v' + d.installed + '）'
+          ? '新版本 <b>v' + d.latest + '</b> 可用（当前 v' + d.installed + '） <button class="button button-small" id="wpbk-do-update">一键更新</button>'
           : '已是最新版本 v' + d.installed);
       })
       .fail(function () {
         $('#wpbk-update-note').html('<span class="wpbk-err">请求失败</span>');
+      });
+  });
+
+  // 面板内直接升级：不等插件页的更新提示（WP 自家检查有 12 小时冷却，经常不显示）
+  $(document).on('click', '#wpbk-do-update', function () {
+    $(this).prop('disabled', true).text('更新中…');
+    $.post(WPBK.ajax, { action: 'wpbk_do_update', nonce: WPBK.nonce })
+      .done(function (res) {
+        const d = res.data || {};
+        if (res.success && d.ok) {
+          $('#wpbk-update-note').html('✅ 已更新到 <b>v' + d.version + '</b>，刷新页面加载新版。'
+            + '<button class="button button-small" onclick="location.reload()">刷新</button>');
+        } else {
+          $('#wpbk-update-note').html('<span class="wpbk-err">' + ((d && d.message) || '更新失败，请去插件页手动更新') + '</span>');
+        }
+      })
+      .fail(function () {
+        $('#wpbk-update-note').html('<span class="wpbk-err">更新请求失败，请去插件页手动更新</span>');
       });
   });
 })(jQuery);

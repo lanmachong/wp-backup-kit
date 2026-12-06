@@ -18,6 +18,7 @@ class WPBK_Updater
         add_filter('plugins_api', [__CLASS__, 'details'], 20, 3);
         add_filter('upgrader_post_install', [__CLASS__, 'fix_destination'], 10, 3);
         add_action('wp_ajax_wpbk_check_update', [__CLASS__, 'ajax_check']);
+        add_action('wp_ajax_wpbk_do_update', [__CLASS__, 'ajax_do_update']);
     }
 
     /**
@@ -152,5 +153,30 @@ class WPBK_Updater
             'package' => $rel['package'] ?? null,
             'api_ok' => (bool) $ver,
         ]);
+    }
+
+    /** 面板「一键更新」：不等插件页提示，直接从 GitHub 升级 */
+    public static function ajax_do_update()
+    {
+        WPBK_Admin::guard();
+        [$has, $ver, $rel] = self::compare(true);
+        if (!$has) {
+            wp_send_json_error(['message' => '已是最新版本 v' . WPBK_VERSION]);
+        }
+        require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
+        $was_active = is_plugin_active(self::SLUG);
+        $skin = new WP_Ajax_Upgrader_Skin();
+        $upgrader = new Plugin_Upgrader($skin);
+        $r = $upgrader->upgrade(self::SLUG);
+        if (!$r || is_wp_error($r)) {
+            $msg = is_wp_error($r) ? $r->get_error_message() : implode('; ', $skin->get_errors());
+            wp_send_json_error(['message' => '更新失败：' . ($msg ?: '下载或解包出错，请去插件页手动更新')]);
+        }
+        // 部分主机（如 Hostinger）更新后会自动停用插件：升完立刻拉起来
+        if ($was_active && !is_plugin_active(self::SLUG)) {
+            activate_plugin(self::SLUG);
+        }
+        delete_site_transient('update_plugins');
+        wp_send_json_success(['ok' => true, 'version' => $ver]);
     }
 }
