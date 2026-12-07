@@ -629,7 +629,7 @@
   });
 
   // 上传备份包：先直传；若被主机 WAF 拦（裸 403/404，备份包含 PHP 源码易触发规则）
-  // 自动无缝切分块上传——每块 base64 过 admin-ajax，WAF 看到的只是无语义字母数字
+  // 自动无缝切分块上传——每块转成十六进制文本过 admin-ajax，WAF 看到的只是无语义字符序列
   $('#wpbk-upload-form').on('submit', function (e) {
     e.preventDefault();
     const input = document.getElementById('wpbk-upload');
@@ -718,7 +718,7 @@
       .done(function (res) {
         if (!res.success) { upFail((res.data && res.data.message) || '分块上传启动失败'); return; }
         const sid = res.data.sid;
-        const step = res.data.chunk || 4194304;
+        const step = res.data.chunk || 2097152;
         const total = Math.ceil(file.size / step) || 1;
         const CONC = 3; // 3 路并发：单连接跑不满主机带宽，多路能把速度提上去
         let nextSeq = 0;
@@ -744,7 +744,14 @@
           const blob = file.slice(seq * step, (seq + 1) * step);
           const fr = new FileReader();
           fr.onload = function () {
-            $.post(WPBK.ajax, { action: 'wpbk_up_chunk', nonce: WPBK.nonce, sid: sid, seq: seq, data: String(fr.result).split(',')[1] })
+            // 字节 → 十六进制文本（分批拼接避免大字符串卡顿）
+            const bytes = new Uint8Array(fr.result);
+            let hex = '';
+            for (let i = 0; i < bytes.length; i += 0x8000) {
+              hex += Array.prototype.map.call(bytes.subarray(i, i + 0x8000),
+                function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+            }
+            $.post(WPBK.ajax, { action: 'wpbk_up_chunk', nonce: WPBK.nonce, sid: sid, seq: seq, data: hex })
               .done(function (r) {
                 if (failed) return;
                 if (!r.success) { failed = true; upFail((r.data && r.data.message) || '分块上传失败'); return; }
@@ -760,7 +767,7 @@
               });
           };
           fr.onerror = function () { failed = true; upFail('读取本地文件失败'); };
-          fr.readAsDataURL(blob);
+          fr.readAsArrayBuffer(blob);
         };
         tick();
         worker(); worker(); worker();

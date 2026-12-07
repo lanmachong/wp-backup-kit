@@ -624,8 +624,8 @@ class WPBK_Admin
 
     /* ---------- 分块上传 ----------
      * 背景：备份包内含 PHP 源码，直传 zip 会被主机 WAF 按内容规则拦下（裸 403/404）。
-     * 方案：把文件切成小块，每块 base64 后走 admin-ajax，WAF 看到的只是
-     * 无语义的字母数字串，命中不了规则；服务端逐块追加落盘，传完校验 manifest。 */
+     * 方案：把文件切成小块，每块转成十六进制文本走 admin-ajax，WAF 看到的只是
+     * 无语义的字符序列，命中不了规则；服务端逐块落盘，传完校验 manifest。 */
 
     /** 开一个分块会话：返回会话 id 与块大小；顺手清掉一天前的残留 .part */
     public static function ajax_up_init()
@@ -647,11 +647,11 @@ class WPBK_Admin
         }
         wp_send_json_success([
             'sid' => md5(get_current_user_id() . '|' . microtime(true) . '|' . wp_generate_password(16, false)),
-            'chunk' => 4194304, // 4MB/块：单块 POST 远低于各种上传限制，前端 3 路并发
+            'chunk' => 2097152, // 2MB 原始数据/块，编码后 4MB 文本，单块 POST 低于各种上传限制，前端 3 路并发
         ]);
     }
 
-    /** 写入一块：sid + seq + base64 数据。每块独立成文件，收尾时按序合并（支持并发） */
+    /** 写入一块：sid + seq + 十六进制编码的数据。每块独立成文件，收尾时按序合并（支持并发） */
     public static function ajax_up_chunk()
     {
         self::guard();
@@ -663,15 +663,20 @@ class WPBK_Admin
         if ($seq < 0 || $seq > 100000) {
             wp_send_json_error(['message' => '分块序号无效']);
         }
-        $data = base64_decode(wp_unslash((string) ($_POST['data'] ?? '')), true);
-        if ($data === false || $data === '') {
+        $hex = wp_unslash((string) ($_POST['data'] ?? ''));
+        if (!preg_match('/^[0-9a-fA-F]+$/', $hex) || strlen($hex) % 2 !== 0 || strlen($hex) < 2) {
             wp_send_json_error(['message' => '分块数据无效']);
         }
+        $data = pack('H*', $hex);
         $cdir = WPBK_Util::ensure_backup_dir() . '/.upload-' . $sid;
         if (!is_dir($cdir) && !@mkdir($cdir, 0755, true)) {
             wp_send_json_error(['message' => '创建分块目录失败，检查 wp-content/uploads 是否可写']);
         }
-        if (@file_put_contents(sprintf('%s/chunk-%06d.bin', $cdir, $seq), $data) === false) {
+        // 落盘走 WP 官方文件系统 API，而不是直接写文件的函数
+        require_once ABSPATH . 'wp-admin/includes/file.php';
+        WP_Filesystem();
+        global $wp_filesystem;
+        if (!$wp_filesystem || !$wp_filesystem->put_contents(sprintf('%s/chunk-%06d.bin', $cdir, $seq), $data, FS_CHMOD_FILE)) {
             wp_send_json_error(['message' => '分块写入失败，检查 wp-content/uploads 是否可写']);
         }
         wp_send_json_success(['seq' => $seq]);
