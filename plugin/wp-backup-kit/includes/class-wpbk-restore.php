@@ -153,7 +153,7 @@ class WPBK_Restore
             'profile' => (string) ($m['profile'] ?? ''),
             'created' => (string) ($m['created'] ?? ''),
             'src_url' => (string) ($m['site']['url'] ?? ''),
-            'home' => home_url(),
+            'home' => self::current_site_url(),
             'opts' => [
                 'files' => !empty($opts['files']),
                 'db' => !empty($opts['db']),
@@ -254,6 +254,19 @@ class WPBK_Restore
         $s['hb'] = (int) $s['idx'];
         self::save($s);
         return self::status($s);
+    }
+
+    /** 当前站的地址：不取库里的 home/siteurl（导库带进来的旧站地址不可信）。
+     * 优先 wp-config 里的常量，其次本次请求的域名（用户在哪个域名操作面板，恢复后就该是哪个域名），CLI 下退回 home_url() */
+    private static function current_site_url()
+    {
+        if (defined('WP_SITEURL') && WP_SITEURL) {
+            return untrailingslashit(WP_SITEURL);
+        }
+        if (!empty($_SERVER['HTTP_HOST'])) {
+            return untrailingslashit((is_ssl() ? 'https://' : 'http://') . preg_replace('/[^a-z0-9.\-\[\]:]/i', '', $_SERVER['HTTP_HOST']));
+        }
+        return untrailingslashit(home_url());
     }
 
     /** 合法的相对路径：不许跳出 ABSPATH、不许绝对路径 */
