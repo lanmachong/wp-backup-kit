@@ -1,8 +1,9 @@
 <?php
 /**
  * Plugin Name: WP 备份工具箱
- * Plugin URI:  https://github.com/
- * Description: 体积小、速度快、引用不断链的 WordPress 备份工具。三种模式：完整备份 / 精简备份 / 克隆包。
+ * Plugin URI:  https://github.com/lanmachong/wp-backup-kit
+ * Description: 体积小、速度快、引用不断链的 WordPress 备份工具。完整 / 精简 / 克隆三种模式，支持在线恢复（可断点续跑）与面板一键更新。
+ * Update URI:  https://github.com/lanmachong/wp-backup-kit
  * Version:     0.1.28
  * Author:      懒码虫
  * License:     GPL-2.0-or-later
