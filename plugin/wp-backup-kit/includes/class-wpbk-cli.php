@@ -155,6 +155,8 @@ class WPBK_CLI
      * : 只覆盖文件，不导数据库
      * [--with-config]
      * : 连 wp-config.php 一起恢复（换站时慎用）
+     * [--reset]
+     * : 重置式恢复——先删掉包里没有的旧文件与旧表再导入（旧主题/插件/媒体不在包里就会被清掉）
      * [--yes]
      * : 跳过确认
      */
@@ -168,8 +170,11 @@ class WPBK_CLI
             'files' => !isset($assoc['no-files']),
             'db' => !isset($assoc['no-db']),
             'config' => isset($assoc['with-config']),
+            'reset' => isset($assoc['reset']),
         ];
-        WP_CLI::confirm('恢复会用这个包覆盖本站' . ($opts['files'] ? '文件和' : '') . ($opts['db'] ? '数据库' : '') . '，继续？', $assoc);
+        WP_CLI::confirm('恢复会用这个包覆盖本站' . ($opts['files'] ? '文件和' : '') . ($opts['db'] ? '数据库' : '')
+            . ($opts['reset'] ? '，【重置式】会先删掉包里没有的旧文件与旧表' : '')
+            . '，继续？', $assoc);
         WPBK_Restore::clear();
         $s = WPBK_Restore::start($path, $opts);
         if (is_wp_error($s)) {

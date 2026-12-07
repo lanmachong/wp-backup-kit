@@ -61,6 +61,51 @@ class WPBK_Restore
         return (is_array($m) && ($m['format'] ?? '') === 'wpbk-zip') ? $m : null;
     }
 
+    /** 恢复前快照的登记文件：恢复会把 wp_options 整表覆盖，反悔信息必须存文件。
+     *  存在备份目录里（恢复引擎本来就跳过 wpbk-backups，不会被自己的恢复覆盖）。 */
+    public static function point_file()
+    {
+        return WPBK_BACKUP_DIR . '/restore-point.json';
+    }
+
+    /** 当前可用的恢复前快照（不存在或包已被删则返回 null） */
+    public static function point()
+    {
+        $f = self::point_file();
+        if (!is_file($f)) {
+            return null;
+        }
+        $p = json_decode((string) file_get_contents($f), true);
+        if (!is_array($p) || empty($p['file'])) {
+            return null;
+        }
+        $path = WPBK_BACKUP_DIR . '/' . basename($p['file']);
+        if (!is_file($path)) {
+            return null;
+        }
+        return [
+            'file' => basename($p['file']),
+            'size' => (int) ($p['size'] ?? 0),
+            'time' => (int) ($p['time'] ?? 0),
+            'available' => true,
+        ];
+    }
+
+    public static function set_point($file, $size)
+    {
+        @file_put_contents(self::point_file(), json_encode([
+            'file' => basename((string) $file),
+            'size' => (int) $size,
+            'time' => time(),
+        ]), LOCK_EX);
+        WPBK_Util::log('恢复前快照已登记：' . basename((string) $file));
+    }
+
+    public static function clear_point()
+    {
+        @unlink(self::point_file());
+    }
+
     public static function start($zip, array $opts = [])
     {
         if (WPBK_Job::active()) {
@@ -113,6 +158,8 @@ class WPBK_Restore
                 'files' => !empty($opts['files']),
                 'db' => !empty($opts['db']),
                 'config' => !empty($opts['config']),
+                // 重置式恢复：先把「包里没有」的旧文件与旧表清掉，等效重置站点后再导入
+                'reset' => !empty($opts['reset']),
             ],
             'list_file' => $list,
             'list_off' => 0,
@@ -120,7 +167,17 @@ class WPBK_Restore
             'bytes' => $bytes,
             'idx' => 0,
             'written' => 0,
-            'phase' => !empty($opts['files']) ? 'files' : (!empty($opts['db']) ? 'db' : 'finalize'),
+            'phase' => !empty($opts['reset']) ? 'reset_files' : (!empty($opts['files']) ? 'files' : (!empty($opts['db']) ? 'db' : 'finalize')),
+            // 重置式恢复的进行中状态（跨请求断点续）
+            'rst_stack' => [],
+            'rst_del' => 0,
+            'rst_bytes' => 0,
+            'rst_rounds' => 0,
+            // reset_db：包内表清单扫描断点
+            'db_tables' => [],
+            'tbl_pos' => 0,
+            'tbl_done' => false,
+            'tables_dropped' => 0,
             'db_size' => $db_size,
             'db_file' => '',
             'db_pos' => 0,
@@ -143,10 +200,14 @@ class WPBK_Restore
         $start = microtime(true);
         $prev = (string) $s['phase'];
         try {
-            if ($s['phase'] === 'files') {
+            if ($s['phase'] === 'reset_files') {
+                $s = self::step_reset_files($s, $budget);
+            } elseif ($s['phase'] === 'files') {
                 $s = self::step_files($s, $budget);
             } elseif ($s['phase'] === 'db') {
                 $s = self::step_db($s, min($budget, 8));
+            } elseif ($s['phase'] === 'reset_db') {
+                $s = self::step_reset_db($s, min($budget, 8));
             } elseif ($s['phase'] === 'finalize') {
                 $s = self::finalize($s);
             }
@@ -242,11 +303,230 @@ class WPBK_Restore
             WPBK_Util::log('恢复：文件 ' . (int) $s['idx'] . '/' . (int) $s['total'] . '（本步写入 ' . $n . '，错误 ' . count($s['errs']) . '）');
         }
         if ($eof) {
-            $s['phase'] = !empty($s['opts']['db']) && $s['db_size'] > 0 ? 'db' : 'finalize';
+            $s['phase'] = !empty($s['opts']['db']) && $s['db_size'] > 0 ? 'db' : (!empty($s['opts']['db']) ? 'reset_db' : 'finalize');
         }
         if (count($s['errs']) > 50) {
             $s['errs'] = array_slice($s['errs'], 0, 50);
         }
+        return $s;
+    }
+
+    /** 重置式恢复 · 文件侧：删掉「包里没有」的站点文件（覆盖导入只加不减，残留正是重导效果差的主因）。
+     *  扫描范围只限 wp-content / wp-admin / wp-includes 三个标准目录；根目录散文件（wp-config.php、
+     *  .htaccess、.user.ini 等主机配置）一律不碰。插件自己、本插件备份目录、.well-known 永远跳过。 */
+    private static function step_reset_files(array $s, $budget)
+    {
+        // 每步重建包内清单集合（22k 行 ~1MB，代价可接受；PHP 请求间无共享内存）
+        $keep = [];
+        $fh = fopen($s['list_file'], 'rb');
+        if (!$fh) {
+            throw new RuntimeException('待恢复清单丢失，请重新开始');
+        }
+        while (($line = fgets($fh)) !== false) {
+            $e = json_decode(trim($line), true);
+            if (is_array($e) && !empty($e['p'])) {
+                $keep[$e['p']] = true;
+            }
+        }
+        fclose($fh);
+
+        $protected = [
+            'wp-content/plugins/wp-backup-kit/',
+            'wp-content/uploads/wpbk-backups/',
+            'wp-content/upgrade/',
+            '.well-known/',
+        ];
+        $roots = ['wp-content', 'wp-admin', 'wp-includes'];
+        $stack = $s['rst_stack'];
+        $rounds = (int) $s['rst_rounds'];
+        if (empty($stack) && $rounds === 0) {
+            foreach (array_reverse($roots) as $r) {
+                if (is_dir(WPBK_Util::abs($r))) {
+                    $stack[] = ['d' => $r, 'first' => true];
+                }
+            }
+            WPBK_Util::log('重置式恢复：开始清理包外旧文件（范围 wp-content / wp-admin / wp-includes）');
+        }
+
+        $start = microtime(true);
+        $deleted = 0;
+        $del_bytes = 0;
+        while ($stack) {
+            $top = array_pop($stack);
+            $rel = $top['d'];
+            if (empty($top['first'])) {
+                // 子项已处理完：目录清空了才删得掉
+                $abs = WPBK_Util::abs($rel);
+                if (is_dir($abs)) {
+                    $cur = @scandir($abs);
+                    if ($cur !== false && count($cur) <= 2) {
+                        @rmdir($abs);
+                        $deleted++;
+                    }
+                }
+            } else {
+                $prot = false;
+                foreach ($protected as $p) {
+                    if (strpos($rel . '/', $p) === 0) {
+                        $prot = true;
+                        break;
+                    }
+                }
+                if ($prot || isset($keep[$rel])) {
+                    continue;
+                }
+                $abs = WPBK_Util::abs($rel);
+                $items = @scandir($abs);
+                if ($items === false) {
+                    continue;
+                }
+                // 本目录自身受保护但子项也要处理（如 wpbk-backups 直接整段跳过由上面的 prot 拦住）
+                $push_children = [];
+                $interrupted = false;
+                foreach ($items as $name) {
+                    if ($name === '.' || $name === '..') {
+                        continue;
+                    }
+                    $crel = $rel . '/' . $name;
+                    $cprot = false;
+                    foreach ($protected as $p) {
+                        if (strpos($crel . '/', $p) === 0) {
+                            $cprot = true;
+                            break;
+                        }
+                    }
+                    if ($cprot) {
+                        continue;
+                    }
+                    $cabs = WPBK_Util::abs($crel);
+                    if (is_dir($cabs)) {
+                        $push_children[] = ['d' => $crel, 'first' => true];
+                        $push_children[] = ['d' => $crel, 'first' => false];
+                    } elseif (is_file($cabs)) {
+                        if (isset($keep[$crel])) {
+                            continue;
+                        }
+                        $del_bytes += (int) @filesize($cabs);
+                        // 已被上一步删掉的（目录中断重扫）不算错误
+                        if (!file_exists($cabs) || @unlink($cabs)) {
+                            $deleted++;
+                            $s['rst_del']++;
+                        } else {
+                            $s['errs'][] = '清理失败：' . $crel;
+                        }
+                    }
+                    // 大目录分批：预算用完就本目录重扫续删（已删的文件直接跳过）
+                    if (microtime(true) - $start > $budget) {
+                        $push_children[] = ['d' => $rel, 'first' => true];
+                        $interrupted = true;
+                        break;
+                    }
+                }
+                // 子目录先入栈：reverse 让正向顺序出栈
+                foreach (array_reverse($push_children) as $c) {
+                    $stack[] = $c;
+                }
+                if ($interrupted) {
+                    break;
+                }
+            }
+            if (microtime(true) - $start > $budget) {
+                break;
+            }
+        }
+        $s['rst_stack'] = $stack;
+        $s['rst_rounds'] = $rounds + 1;
+        $s['rst_bytes'] += $del_bytes;
+        if ($deleted > 0) {
+            WPBK_Util::log('重置式恢复：本步清理 ' . $deleted . ' 项，累计 ' . (int) $s['rst_del'] . ' 个文件（' . WPBK_Util::bytes((int) $s['rst_bytes']) . '）');
+        }
+        if (empty($stack)) {
+            WPBK_Util::log('重置式恢复：包外旧文件清理完成，共 ' . (int) $s['rst_del'] . ' 个文件');
+            $s['phase'] = !empty($s['opts']['files']) ? 'files' : (!empty($s['opts']['db']) ? 'db' : 'finalize');
+        }
+        if (count($s['errs']) > 50) {
+            $s['errs'] = array_slice($s['errs'], 0, 50);
+        }
+        return $s;
+    }
+
+    /** 重置式恢复 · 数据库侧：导库完成后，删掉「包里没有」的旧表（旧插件卸载残留是效果差的主因之二） */
+    private static function step_reset_db(array $s, $budget)
+    {
+        if (empty($s['opts']['db'])) {
+            $s['phase'] = 'finalize';
+            return $s;
+        }
+        // 阶段 1：从已解压的 db_file 流式扫描 DROP TABLE 语句，收集包内表清单（可断点续）
+        if (!$s['tbl_done']) {
+            if (empty($s['db_file']) || !is_file($s['db_file'])) {
+                WPBK_Util::log('重置式恢复：没有可用的导入 SQL，跳过旧表清理');
+                $s['tbl_done'] = true;
+                $s['phase'] = 'finalize';
+                return $s;
+            }
+            $fh = gzopen($s['db_file'], 'rb');
+            if (!$fh) {
+                $s['phase'] = 'error';
+                $s['errs'][] = '重置式恢复：SQL 文件无法打开';
+                return $s;
+            }
+            if (!empty($s['tbl_pos'])) {
+                gzseek($fh, (int) $s['tbl_pos']);
+            }
+            $start = microtime(true);
+            $tail = (string) ($s['tbl_tail'] ?? '');
+            while (microtime(true) - $start <= $budget) {
+                $chunk = gzread($fh, 262144);
+                if ($chunk === false || $chunk === '') {
+                    $s['tbl_done'] = true;
+                    break;
+                }
+                $buf = $tail . $chunk;
+                if (preg_match_all('/DROP TABLE IF EXISTS `([^`]+)`/', $buf, $mm)) {
+                    foreach ($mm[1] as $t) {
+                        $s['db_tables'][$t] = true;
+                    }
+                }
+                $tail = strlen($buf) > 40 ? substr($buf, -40) : $buf;
+                $s['tbl_pos'] = gztell($fh);
+            }
+            gzclose($fh);
+            $s['tbl_tail'] = $s['tbl_done'] ? '' : $tail;
+            if (!$s['tbl_done']) {
+                return $s;
+            }
+            unset($s['tbl_tail']);
+        }
+
+        // 阶段 2：SHOW TABLES 与包内清单求差集，DROP 掉残留表
+        global $wpdb;
+        if (empty($s['db_tables'])) {
+            // 保命：导入 SQL 里一条 DROP TABLE 都没扫到（异常包），绝不能清库
+            WPBK_Util::log('重置式恢复：导入 SQL 里没有表清单，跳过旧表清理');
+            $s['phase'] = 'finalize';
+            return $s;
+        }
+        $tables = $wpdb->get_col('SHOW TABLES');
+        $drop = [];
+        foreach ((array) $tables as $t) {
+            if (!isset($s['db_tables'][$t])) {
+                $drop[] = $t;
+            }
+        }
+        if ($drop) {
+            $wpdb->suppress_errors(true);
+            foreach ($drop as $t) {
+                if ($wpdb->query('DROP TABLE IF EXISTS `' . str_replace('`', '', (string) $t) . '`')) {
+                    $s['tables_dropped']++;
+                }
+            }
+            $wpdb->suppress_errors(false);
+            WPBK_Util::log('重置式恢复：删除包外旧表 ' . $s['tables_dropped'] . ' 张（' . implode('、', array_slice($drop, 0, 8)) . ($drop && count($drop) > 8 ? ' 等' : '') . '）');
+        } else {
+            WPBK_Util::log('重置式恢复：没有包外旧表需要清理');
+        }
+        $s['phase'] = 'finalize';
         return $s;
     }
 
@@ -334,7 +614,8 @@ class WPBK_Restore
             $s['sql_buf'] = '';
         }
         if ($done) {
-            $s['phase'] = 'finalize';
+            // reset_db 阶段内部有保护：包里没有表清单时绝不 DROP
+            $s['phase'] = !empty($s['opts']['reset']) ? 'reset_db' : 'finalize';
         }
         return $s;
     }
@@ -398,19 +679,24 @@ class WPBK_Restore
     public static function status(array $s)
     {
         $pct = 0;
-        if ($s['phase'] === 'files') {
+        if ($s['phase'] === 'reset_files') {
+            // 无总量可预估：给个安静的中间值，靠日志看细节
+            $pct = 5;
+        } elseif ($s['phase'] === 'files') {
             $pct = $s['total'] > 0 ? (int) floor($s['idx'] / $s['total'] * 75) : 0;
         } elseif ($s['phase'] === 'db') {
             $pct = 75;
             if ($s['db_size'] > 0 && !empty($s['db_file']) && is_file($s['db_file'])) {
                 $pct = 75 + (int) floor(min(1, (int) $s['db_pos'] / max(1, (int) filesize($s['db_file']))) * 23);
             }
+        } elseif ($s['phase'] === 'reset_db') {
+            $pct = 98;
         } elseif ($s['phase'] === 'finalize') {
             $pct = 99;
         } elseif ($s['phase'] === 'done' || $s['phase'] === 'error') {
             $pct = 100;
         }
-        return [
+        $st = [
             'phase' => $s['phase'],
             'progress' => $pct,
             'file' => $s['file'],
@@ -418,11 +704,19 @@ class WPBK_Restore
             'total' => (int) $s['total'],
             'bytes' => (int) $s['bytes'],
             'db_stmts' => (int) $s['db_stmts'],
+            'reset' => !empty($s['opts']['reset']),
+            'reset_deleted' => (int) ($s['rst_del'] ?? 0),
+            'tables_dropped' => (int) ($s['tables_dropped'] ?? 0),
             'errs' => array_slice($s['errs'], 0, 8),
             'db_errs' => array_slice($s['db_errs'], 0, 8),
             'note' => (string) ($s['note'] ?? ''),
             'log' => WPBK_Util::tail_log(10),
         ];
+        // done 时附带可用快照：前端据此显示「回到恢复前」按钮
+        if ($s['phase'] === 'done') {
+            $st['rollback'] = self::point();
+        }
+        return $st;
     }
 
     public static function abort()

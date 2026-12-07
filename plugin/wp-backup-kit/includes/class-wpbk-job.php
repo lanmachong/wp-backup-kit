@@ -47,7 +47,7 @@ class WPBK_Job
         return $j;
     }
 
-    public static function start($profile, $cap = 1920, $include_trash = false, $pick = null, $include_backups = false)
+    public static function start($profile, $cap = 1920, $include_trash = false, $pick = null, $include_backups = false, $snapshot = false)
     {
         if (!WPBK_Util::lock('job', 900)) {
             return new WP_Error('busy', '已有任务在跑，稍等或清理锁后再试');
@@ -60,6 +60,8 @@ class WPBK_Job
         $job = [
             'id' => $id,
             'profile' => $profile,
+            // 恢复前快照：完成后登记为「恢复点」，恢复效果不满意时可一键回滚
+            'snapshot' => (bool) $snapshot,
             'cap' => (int) $cap,
             'trash' => (bool) $include_trash,
             'backups' => (bool) $include_backups,
@@ -272,8 +274,14 @@ class WPBK_Job
             'time' => time(),
             'files' => count($files),
             'db' => $job['stats']['db'] ?? [],
+            'snapshot' => !empty($job['snapshot']),
         ]);
         update_option('wpbk_history', array_slice($hist, 0, 10), false);
+
+        // 恢复前快照：登记为恢复点（存文件，恢复覆盖 wp_options 也不会丢）
+        if (!empty($job['snapshot'])) {
+            WPBK_Restore::set_point($job['archive'], $size);
+        }
 
         $job['phase'] = 'done';
         $job['archive_bytes'] = $size;
@@ -317,6 +325,9 @@ class WPBK_Job
                     . '（插件/主题/核心等必需目录始终包含）。'
                 : '按自选目录范围打包：只含必需目录（插件/主题/核心/配置），已取消全部可选目录。';
         }
+        if (!empty($job['snapshot'])) {
+            $n[] = '这是恢复前自动快照：登记为恢复点后才能开始恢复。恢复效果不满意时，可在面板「恢复前快照」卡片一键回到这个状态。';
+        }
         return $n;
     }
 
@@ -349,6 +360,7 @@ class WPBK_Job
             'stats' => $job['stats'],
             'archive' => basename((string) $job['archive']),
             'profile' => $job['profile'],
+            'snapshot' => !empty($job['snapshot']),
             'log' => WPBK_Util::tail_log(12),
         ];
     }

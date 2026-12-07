@@ -9,7 +9,7 @@ class WPBK_Admin
     {
         add_action('admin_menu', [__CLASS__, 'menu']);
         add_action('admin_enqueue_scripts', [__CLASS__, 'assets']);
-        foreach (['wpbk_scan', 'wpbk_measure_start', 'wpbk_measure_step', 'wpbk_harvest_clear', 'wpbk_start', 'wpbk_step', 'wpbk_status', 'wpbk_abort', 'wpbk_prune', 'wpbk_verify', 'wpbk_restore_start', 'wpbk_restore_step', 'wpbk_restore_status', 'wpbk_restore_abort', 'wpbk_up_init', 'wpbk_up_chunk', 'wpbk_up_done'] as $a) {
+        foreach (['wpbk_scan', 'wpbk_measure_start', 'wpbk_measure_step', 'wpbk_harvest_clear', 'wpbk_start', 'wpbk_step', 'wpbk_status', 'wpbk_abort', 'wpbk_prune', 'wpbk_verify', 'wpbk_restore_start', 'wpbk_restore_step', 'wpbk_restore_status', 'wpbk_restore_abort', 'wpbk_rollback', 'wpbk_rollback_drop', 'wpbk_up_init', 'wpbk_up_chunk', 'wpbk_up_done'] as $a) {
             add_action('wp_ajax_' . $a, [__CLASS__, 'ajax_' . str_replace('wpbk_', '', $a)]);
         }
         add_action('admin_post_wpbk_download', [__CLASS__, 'download']);
@@ -235,6 +235,12 @@ class WPBK_Admin
                     <label class="wpbk-check"><input type="checkbox" id="wpbk-r-db" checked> 恢复数据库</label>
                     <label class="wpbk-check"><input type="checkbox" id="wpbk-r-config"> 恢复 wp-config.php</label>
                 </p>
+                <p class="wpbk-row wpbk-ropts">
+                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-snap" checked> 恢复前自动快照（效果不行可一键回滚，多花一次备份的时间）</label>
+                </p>
+                <p class="wpbk-row wpbk-ropts">
+                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-reset"> 重置式恢复（先删掉包里没有的旧文件与旧表再导入，最接近全新效果；不可轻率使用）</label>
+                </p>
                 <p class="wpbk-hint">默认不动 <code>wp-config.php</code>：它存的是本站数据库账号，换站恢复时用旧的会连不上库。</p>
                 <p class="wpbk-row">
                     <button class="button button-primary" id="wpbk-restore-go">开始恢复</button>
@@ -249,7 +255,21 @@ class WPBK_Admin
             </div>
 
             <div class="wpbk-card">
-                <h2>2. 恢复后工具</h2>
+                <h2>2. 恢复前快照（反悔用）</h2>
+                <p class="wpbk-hint">勾选「恢复前自动快照」开始恢复时，会先把当前站完整备份一份并登记在这里。恢复完觉得效果不行，点下面按钮就能回到恢复前的状态。</p>
+                <p id="wpbk-snap-info" class="wpbk-hint">查询中…</p>
+                <p class="wpbk-row">
+                    <button class="button button-primary" id="wpbk-rollback" disabled>回到恢复前的状态</button>
+                    <button class="button" id="wpbk-snap-drop" disabled>删除快照记录</button>
+                </p>
+                <div id="wpbk-rollback-progress" style="display:none">
+                    <div class="wpbk-bar"><div id="wpbk-rb-bar" style="width:0%"></div></div>
+                    <p id="wpbk-rb-text" class="wpbk-hint"></p>
+                </div>
+            </div>
+
+            <div class="wpbk-card">
+                <h2>3. 恢复后工具</h2>
                 <p>克隆包恢复后，必须修剪附件元数据，否则页面 srcset 会继续请求不存在的尺寸（404 但版面不塌）。</p>
                 <p class="wpbk-row">
                     <button class="button" id="wpbk-prune">修剪附件元数据</button>
@@ -428,7 +448,7 @@ class WPBK_Admin
             }
         }
         WPBK_Job::clear();
-        $job = WPBK_Job::start($profile, $cap, !empty($_POST['trash']), $pick, !empty($_POST['backups']));
+        $job = WPBK_Job::start($profile, $cap, !empty($_POST['trash']), $pick, !empty($_POST['backups']), !empty($_POST['snapshot']));
         if (is_wp_error($job)) {
             wp_send_json_error(['message' => $job->get_error_message()]);
         }
@@ -471,6 +491,7 @@ class WPBK_Admin
             'files' => !empty($_POST['files']),
             'db' => !empty($_POST['db']),
             'config' => !empty($_POST['config']),
+            'reset' => !empty($_POST['reset']),
         ];
         if (!$opts['files'] && !$opts['db']) {
             wp_send_json_error(['message' => '至少勾选「恢复文件」或「恢复数据库」']);
@@ -494,7 +515,10 @@ class WPBK_Admin
     {
         self::guard();
         $s = WPBK_Restore::get();
-        wp_send_json_success($s ? WPBK_Restore::status($s) : ['phase' => 'none']);
+        $out = $s ? WPBK_Restore::status($s) : ['phase' => 'none'];
+        // 任何时候都带上可用快照：恢复 tab 的快照卡片靠它渲染
+        $out['rollback'] = WPBK_Restore::point();
+        wp_send_json_success($out);
     }
 
     public static function ajax_restore_abort()
@@ -502,6 +526,32 @@ class WPBK_Admin
         self::guard();
         WPBK_Restore::abort();
         wp_send_json_success(['phase' => 'aborted']);
+    }
+
+    /** 一键回滚：用恢复前快照包做一次常规恢复（文件 + 数据库，不再嵌套快照） */
+    public static function ajax_rollback()
+    {
+        self::guard();
+        $p = WPBK_Restore::point();
+        if (!$p) {
+            wp_send_json_error(['message' => '没有可用的恢复前快照（可能已被删除）']);
+        }
+        $path = WPBK_BACKUP_DIR . '/' . $p['file'];
+        WPBK_Restore::clear();
+        $s = WPBK_Restore::start($path, ['files' => 1, 'db' => 1, 'config' => 0, 'reset' => 0]);
+        if (is_wp_error($s)) {
+            wp_send_json_error(['message' => $s->get_error_message()]);
+        }
+        WPBK_Util::log('回滚开始：回到恢复前的状态（' . $p['file'] . '）');
+        wp_send_json_success(WPBK_Restore::status($s));
+    }
+
+    /** 删除恢复点登记（快照包本身仍留在历史里，可在历史表里删） */
+    public static function ajax_rollback_drop()
+    {
+        self::guard();
+        WPBK_Restore::clear_point();
+        wp_send_json_success(['dropped' => true]);
     }
 
     /** 上传恢复包：落到备份目录并登记历史，方便列表里直接选 */
