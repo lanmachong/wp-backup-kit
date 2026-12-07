@@ -680,20 +680,26 @@ class WPBK_Restore
             } catch (Throwable $e) {
                 // 保底：写回中断时本站会话已随导库失效，种上包管理员登录态让恢复能继续跑完
                 WPBK_Util::log('恢复：账号写回中断（' . $e->getMessage() . '），先种包管理员登录态保底，断点稍后续跑');
-                self::relogin_package_admin($s);
+                $uid = self::relogin_package_admin();
+                if ($uid) {
+                    $s['reauth_user'] = $uid;
+                }
             }
         } elseif ($s['phase'] === 'finalize' && !empty($s['opts']['replace_admin'])) {
-            self::relogin_package_admin($s);
+            $uid = self::relogin_package_admin();
+            if ($uid) {
+                $s['reauth_user'] = $uid;
+            }
         }
         return $s;
     }
 
-    /** 勾选了「用包里的账号替换」：给包里的管理员种登录 cookie，恢复完不用重新登录 */
-    private static function relogin_package_admin(array $s)
+    /** 给包里的管理员种登录 cookie，返回用户 ID（失败返回 0）。恢复完不用重新登录 */
+    private static function relogin_package_admin()
     {
         global $wpdb;
         if (!function_exists('wp_set_auth_cookie') || headers_sent()) {
-            return false;
+            return 0;
         }
         // 注意 meta_key 前缀不能限定为 $wpdb->prefix：包带来的 usermeta 用的是源站前缀，
         // 与本站 wp-config 定义的可能不同（跨站恢复的常态）
@@ -703,18 +709,17 @@ class WPBK_Restore
             . " ORDER BY u.ID ASC LIMIT 1"
         );
         if (!$uid) {
-            return false;
+            return 0;
         }
         try {
             wp_clear_auth_cookie();
             wp_set_auth_cookie($uid, true, is_ssl());
         } catch (Throwable $e) {
             WPBK_Util::log('恢复：自动登录包内管理员失败（' . $e->getMessage() . '）');
-            return false;
+            return 0;
         }
-        $s['reauth_user'] = $uid;
         WPBK_Util::log('恢复：已登录包内管理员（用户 ' . $uid . '），恢复结束后无需重新登录');
-        return true;
+        return $uid;
     }
 
     /** 把导库前的本站用户与登录态写回：INSERT 整行覆盖包里的同 ID 用户，再恢复 capabilities 与会话令牌 */
