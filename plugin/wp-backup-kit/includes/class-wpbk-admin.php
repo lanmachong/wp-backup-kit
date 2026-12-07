@@ -120,7 +120,7 @@ class WPBK_Admin
                                 <option value="2560">补 ≤2560px</option>
                             </select>
                         </label>
-                        <span class="wpbk-hint">仅克隆包生效：页面实际用到的尺寸永远带上；这里决定是否再给每个附件补一张可编辑的大图（补了包体会变大）</span>
+                        <span class="wpbk-hint">仅克隆包生效：页面硬引用的那张永远带上；这里决定是否再为每个附件补一张可编辑的大图（补了包体会变大）</span>
                     </p>
                     <p class="wpbk-row">
                         <label class="wpbk-check">

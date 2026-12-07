@@ -341,6 +341,12 @@ class WPBK_Scanner
 
         // 克隆：代码/配置全留（不然恢复后跑不起来）；图片按页面实际引用的尺寸保留
         if ($profile === 'clone') {
+            // 采集失败兜底（站上没什么可爬的页面 / 自请求互锁 / 前台 301）：
+            // 宁可包大一点，也不能静默把媒体全丢了——那种包恢复后整站图片 404。
+            if (is_array($keep_set) && !empty($keep_set['__wpbk_all_media__'])
+                && strpos($rel, 'wp-content/uploads/') === 0) {
+                return true;
+            }
             $type = self::classify($rel);
             // uploads 下的 css/js/字体/json/map/svg 是插件或主题生成的运行时资源
             // （Elementor 的 post-<id>.css、WooCommerce 的样式、自定义字体都在这里）。

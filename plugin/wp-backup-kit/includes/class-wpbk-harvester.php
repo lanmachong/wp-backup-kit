@@ -31,7 +31,7 @@ class WPBK_Harvester
     {
         $s = get_option(self::STATE_OPTION);
         if (!is_array($s)) {
-            $s = ['urls' => null, 'idx' => 0, 'refs' => [], 'pages' => 0, 'timeouts' => 0, 'done' => false, 'started' => time()];
+            $s = ['urls' => null, 'idx' => 0, 'refs' => [], 'refs_p' => [], 'pages' => 0, 'timeouts' => 0, 'done' => false, 'started' => time()];
         }
         return $s;
     }
@@ -169,7 +169,7 @@ class WPBK_Harvester
             }
             $consecutive_timeout = 0;
             $s['pages']++;
-            $this->parse_html(wp_remote_retrieve_body($r), $url, $s['refs']);
+            $this->parse_html(wp_remote_retrieve_body($r), $url, $s['refs'], $s['refs_p']);
             $s['idx']++;
             $processed++;
             if (microtime(true) - $start > $budget) {
@@ -183,6 +183,7 @@ class WPBK_Harvester
                 $p = $this->url_to_rel($u);
                 if ($p !== '' && file_exists(WPBK_Util::abs('wp-content/uploads/' . $p))) {
                     $s['refs'][$p] = 1;
+                    $s['refs_p'][$p] = 1;
                 }
             }
             unset($s['urls'], $s['css_refs']);
@@ -196,7 +197,7 @@ class WPBK_Harvester
         ];
     }
 
-    private function parse_html($html, $url, array &$refs)
+    private function parse_html($html, $url, array &$refs, array &$refs_p = null)
     {
         if (!$html) {
             return;
@@ -205,6 +206,29 @@ class WPBK_Harvester
         // 所有 uploads 下的资源引用（src/srcset/data-src/data-bg/style url() 都落在这里）
         $re = '~(?:https?:)?//[^"\'<>\s,()]+?/wp-content/uploads/[^"\'<>\s,()?#]+\.(?:png|jpe?g|webp|gif|svg|avif|mp4|pdf)~i';
         $re_rel = '~["\'(]((?:\.\./)*/?wp-content/uploads/[^"\'<>\s,()?#]+\.(?:png|jpe?g|webp|gif|svg|avif|mp4|pdf))~i';
+        foreach ($this->scan_urls($re, $re_rel, $html) as $u) {
+            $p = $this->url_to_rel($u);
+            if ($p !== '') {
+                $refs[$p] = 1;
+            }
+        }
+        if (!is_array($refs_p)) {
+            return;
+        }
+        // srcset 只是「响应式备选」，浏览器按视口挑，缺项会回退到 src；
+        // 去掉 srcset/data-srcset 后再抓一遍 = 页面一定会请求的那些地址。
+        $nos = preg_replace('#\b(?:data-)?srcset\s*=\s*(["\']).*?\1#is', '', $html);
+        foreach ($this->scan_urls($re, $re_rel, (string) $nos) as $u) {
+            $p = $this->url_to_rel($u);
+            if ($p !== '') {
+                $refs_p[$p] = 1;
+            }
+        }
+    }
+
+    /** 按两条正则捞 uploads 地址 */
+    private function scan_urls($re, $re_rel, $html)
+    {
         $found = [];
         if (preg_match_all($re, $html, $m)) {
             $found = array_merge($found, $m[0]);
@@ -212,12 +236,7 @@ class WPBK_Harvester
         if (preg_match_all($re_rel, $html, $m2)) {
             $found = array_merge($found, $m2[1]);
         }
-        foreach ($found as $u) {
-            $p = $this->url_to_rel($u);
-            if ($p !== '') {
-                $refs[$p] = 1;
-            }
-        }
+        return $found;
     }
 
     /** URL 或相对路径 → uploads 相对路径（去掉域名、查询串、URL 编码） */
@@ -234,6 +253,18 @@ class WPBK_Harvester
             return '';
         }
         return ltrim(substr($path, $pos + strlen('/wp-content/uploads/')), '/');
+    }
+
+    /** 页面「一定会请求」的引用（已剔除 srcset 备选尺寸） */
+    public function refs_primary()
+    {
+        $s = $this->state();
+        // 老采集状态里没有这个键：退化成全量引用（跟升级前一致）。
+        // 注意键存在但为空数组时是真的「没有硬引用」，不能当成老状态。
+        if (!array_key_exists('refs_p', $s)) {
+            return array_keys((array) $s['refs']);
+        }
+        return array_keys((array) $s['refs_p']);
     }
 
     /** 已采集的引用集合（相对 uploads） */
@@ -294,9 +325,10 @@ class WPBK_Harvester
     /**
      * 从引用集生成 keep_set。
      *
-     * 0.1.38 起不再「每个附件只留一张」：页面 HTML 里写死的是具体尺寸的 URL
-     * （Elementor 的 _elementor_data 存的就是 -768x1024 这类地址），把引用的那张换成
-     * 另一张尺寸，恢复后前端照样 404。所以「页面请求过哪个文件，就带哪个文件」。
+     * 原则：一个附件只带「页面一定会请求的那一张」，别把 srcset 里所有响应式尺寸全塞进来。
+     * - src / CSS url() / data-bg 这类直接引用（refs_p）= 硬引用，缺了就是 404，必须带；
+     * - srcset 里的其它尺寸只是浏览器按视口挑的备选，缺项时浏览器回退到 src，
+     *   顶多清晰度降一档，不会坏图。全带上会让包体翻倍（实测一个站 262MB → 488MB）。
      *
      * $masters_cap > 0 时，额外给每个附件补一张可编辑的大图（母版/-scaled），
      * 供恢复后在编辑器里换尺寸用；默认 0 = 不补，包最小。
@@ -304,9 +336,14 @@ class WPBK_Harvester
     public function build_keep_set($masters_cap = 0)
     {
         $keep = [];
-        $stats = ['picked' => 0, 'dropped' => 0, 'bytes' => 0, 'masters' => 0, 'missing' => 0];
-        $groups = [];
-        foreach ($this->refs() as $rel) {
+        $stats = ['picked' => 0, 'dropped' => 0, 'bytes' => 0, 'masters' => 0, 'missing' => 0, 'refs' => 0, 'primary' => 0];
+        $primary = array_flip($this->refs_primary());
+        $groups = [];      // base => ['refs' => [rel...], 'prim' => [rel...]]
+        $loose = [];       // 视频/pdf/svg：直接带
+        $refs = $this->refs();
+        $stats['refs'] = count($refs);
+
+        foreach ($refs as $rel) {
             $rel = ltrim((string) $rel, '/');
             // 兼容：万一把带前缀的地址塞进来（旧采集状态/手工导入），统一剥成 uploads 相对路径
             if (strpos($rel, 'wp-content/uploads/') === 0) {
@@ -315,22 +352,41 @@ class WPBK_Harvester
             if ($rel === '') {
                 continue;
             }
-            $abs = WPBK_Util::abs('wp-content/uploads/' . $rel);
-            if (!is_file($abs)) {
+            if (!is_file(WPBK_Util::abs('wp-content/uploads/' . $rel))) {
                 $stats['missing']++;   // 库里引用了但磁盘上本来就没有，恢复后必然是 404，先记账
                 continue;
             }
-            $key = 'wp-content/uploads/' . $rel;
-            if (isset($keep[$key])) {
+            $ext = strtolower(pathinfo($rel, PATHINFO_EXTENSION));
+            if (!in_array($ext, ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif'], true)) {
+                $loose[$rel] = true;   // 视频/PDF/SVG 不分尺寸，引用即带
                 continue;
             }
-            $keep[$key] = true;
-            $stats['picked']++;
-            $stats['bytes'] += (int) filesize($abs);
-            $ext = strtolower(pathinfo($rel, PATHINFO_EXTENSION));
-            if (in_array($ext, ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif'], true)) {
-                $groups[$this->base_of($rel)] = true;
+            $base = $this->base_of($rel);
+            $groups[$base]['refs'][] = $rel;
+            if (isset($primary[$rel])) {
+                $groups[$base]['prim'][] = $rel;
+                $stats['primary']++;
             }
+        }
+
+        foreach ($loose as $rel => $_) {
+            $keep['wp-content/uploads/' . $rel] = true;
+            $stats['picked']++;
+            $stats['bytes'] += (int) filesize(WPBK_Util::abs('wp-content/uploads/' . $rel));
+        }
+
+        foreach ($groups as $base => $g) {
+            $cand = array_values(array_unique(array_merge($g['refs'], $this->siblings($base))));
+            $picked = !empty($g['prim']) ? $g['prim'] : [$this->pick_smallest($g['refs'])];
+            foreach ($picked as $rel) {
+                if ($rel === null) {
+                    continue;
+                }
+                $keep['wp-content/uploads/' . $rel] = true;
+                $stats['picked']++;
+                $stats['bytes'] += (int) filesize(WPBK_Util::abs('wp-content/uploads/' . $rel));
+            }
+            $stats['dropped'] += max(0, count($cand) - count($picked));
         }
 
         if ($masters_cap > 0) {
@@ -349,6 +405,21 @@ class WPBK_Harvester
             }
         }
         return ['keep' => $keep, 'stats' => $stats];
+    }
+
+    /** 只在 srcset 出现、没有硬引用的附件：取宽度最小的那张（小屏必用，大屏回退到它也不变形） */
+    private function pick_smallest(array $files)
+    {
+        $best = null;
+        $bw = PHP_INT_MAX;
+        foreach ($files as $rel) {
+            $w = (int) (@getimagesize(WPBK_Util::abs('wp-content/uploads/' . $rel))[0] ?? 0);
+            if ($w > 0 && $w < $bw) {
+                $bw = $w;
+                $best = $rel;
+            }
+        }
+        return $best !== null ? $best : ($files ? $files[0] : null);
     }
 
     /**

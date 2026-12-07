@@ -115,7 +115,18 @@ class WPBK_Job
                         return self::status($job);
                     }
                     if ($r['done']) {
-                        $built = $h->build_keep_set((int) $job['cap']);
+                        // 一页都没抓到 / 引用数为 0：多半是前台 301、自请求互锁或站点本来就空。
+                        // 这种时候不能拿「空引用集」当真——否则克隆包会把 uploads 里的图全丢掉。
+                        if ((int) $r['refs'] < 3) {
+                            $built = [
+                                'keep' => ['__wpbk_all_media__' => true],
+                                'stats' => ['picked' => 0, 'dropped' => 0, 'bytes' => 0, 'masters' => 0,
+                                            'missing' => 0, 'refs' => (int) $r['refs'], 'primary' => 0, 'fallback' => 1],
+                            ];
+                            WPBK_Util::log('采集只拿到 ' . (int) $r['refs'] . ' 个引用，改用「保留全部媒体」兜底');
+                        } else {
+                            $built = $h->build_keep_set((int) $job['cap']);
+                        }
                         $job['keep'] = $built['keep'];
                         $job['stats']['harvest'] = ['pages' => $r['pages'], 'refs' => $r['refs']] + $built['stats'];
                         $job['phase'] = 'list';
@@ -316,6 +327,10 @@ class WPBK_Job
         foreach ($entries as $e) {
             $have[$e['n']] = true;
         }
+        unset($keep['__wpbk_all_media__']);
+        if (!$keep) {
+            return null;
+        }
         $missing = [];
         foreach ($keep as $rel => $_) {
             if (!isset($have[$rel])) {
@@ -339,7 +354,11 @@ class WPBK_Job
         $n = [];
         if ($job['profile'] === 'clone') {
             $n[] = '克隆包代码齐全（核心/插件/主题），可直接还原成能跑的站。';
-            $n[] = '图片按页面实际请求的尺寸逐张打包（HTML 的 src/srcset/内联 style 与 uploads 内 CSS 的 url() 都算引用），恢复后不会再出现「引用的尺寸 404」。';
+            $n[] = '每个附件只带「页面一定会请求的那一张」（src / 内联 style / uploads 内 CSS 的 url() 这类硬引用）；srcset 里的其它响应式尺寸不重复进包——浏览器缺项时会回退到这张，包体不会翻倍。';
+            if (!empty($job['stats']['harvest']['fallback'])) {
+                $n[] = '注意：这次页面引用采集只拿到 ' . (int) ($job['stats']['harvest']['refs'] ?? 0)
+                    . ' 个地址（站点没内容、前台 301 或自请求互锁），已自动改为「保留 uploads 下全部媒体」，避免恢复后整站图片 404。';
+            }
             $n[] = 'uploads 下的 css/js/字体/json/svg 等运行时资源一律带上（Elementor 的 post-<id>.css 就在 uploads/elementor/css），否则页面会掉样式。';
             if (!empty($job['cap'])) {
                 $n[] = '另按你的选择为每个附件补了一张 ≤' . (int) $job['cap'] . 'px 的母版大图，便于恢复后在编辑器里换尺寸。';
