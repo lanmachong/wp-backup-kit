@@ -17,6 +17,7 @@ class WPBK_Job
 
     public static function save(array $j)
     {
+        $j['hb'] = time(); // 心跳：每次写状态都刷新，用于识别僵尸任务
         update_option(self::OPTION, $j, false);
     }
 
@@ -33,7 +34,17 @@ class WPBK_Job
         if (!$j) {
             return null;
         }
-        return in_array($j['phase'] ?? '', ['harvest', 'list', 'db', 'files', 'finalize'], true) ? $j : null;
+        if (!in_array($j['phase'] ?? '', ['harvest', 'list', 'db', 'files', 'finalize'], true)) {
+            return null;
+        }
+        // 30 分钟无心跳 = 僵尸任务（浏览器关了轮询、或恢复导库把备份时的任务状态带了回来）：
+        // 自动清掉，不挡新的备份/恢复。跑着的任务每秒都在写状态，不会误伤。
+        if (time() - (int) ($j['hb'] ?? 0) > 1800) {
+            self::clear();
+            WPBK_Util::log('清理僵尸备份任务状态（超 30 分钟无心跳）');
+            return null;
+        }
+        return $j;
     }
 
     public static function start($profile, $cap = 1920, $include_trash = false, $pick = null, $include_backups = false)
