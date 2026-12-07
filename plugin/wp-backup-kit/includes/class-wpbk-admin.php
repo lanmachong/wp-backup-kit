@@ -230,26 +230,29 @@ class WPBK_Admin
                     <div class="wpbk-bar"><div id="wpbk-up-fill" style="width:0%"></div></div>
                     <p id="wpbk-up-text" class="wpbk-hint"></p>
                 </div>
-                <p class="wpbk-row wpbk-ropts">
-                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-files" checked> 恢复文件</label>
-                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-db" checked> 恢复数据库</label>
-                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-config"> 恢复 wp-config.php</label>
-                </p>
-                <p class="wpbk-row wpbk-ropts">
-                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-snap" checked> 恢复前自动快照（效果不行可一键回滚，多花一次备份的时间）</label>
-                </p>
-                <p class="wpbk-row wpbk-ropts">
-                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-reset"> 重置式恢复（先删掉包里没有的旧文件与旧表再导入，最接近全新效果；不可轻率使用）</label>
-                </p>
-                <p class="wpbk-row wpbk-ropts">
-                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-replace-admin"> 用包里的账号密码替换本站管理员（默认不勾选：保留本站管理员账号密码与登录状态，恢复完不用重新登录、也不会跳到源站）</label>
-                </p>
-                <p class="wpbk-hint">默认不动 <code>wp-config.php</code>：它存的是本站数据库账号，换站恢复时用旧的会连不上库。</p>
+                <p class="wpbk-hint">点「开始恢复」即可：默认恢复 <b>文件 + 数据库</b>，恢复前自动快照（可回滚），并<b>保留本站账号密码与登录状态</b>——恢复完留在本站，不用重新登录。</p>
                 <p class="wpbk-row">
                     <button class="button button-primary" id="wpbk-restore-go">开始恢复</button>
                     <button class="button" id="wpbk-restore-abort" disabled>中止恢复</button>
                     <span id="wpbk-restore-est" class="wpbk-hint"></span>
                 </p>
+                <details class="wpbk-adv">
+                    <summary><b>高级选项</b>（一般不用动）</summary>
+                    <p class="wpbk-row wpbk-ropts">
+                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-files" checked> 恢复文件</label>
+                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-db" checked> 恢复数据库</label>
+                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-config"> 恢复 wp-config.php（它存的是本站数据库账号，换站恢复勾了会连不上库）</label>
+                    </p>
+                    <p class="wpbk-row wpbk-ropts">
+                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-snap" checked> 恢复前自动快照（效果不行可一键回滚，多花一次备份的时间）</label>
+                    </p>
+                    <p class="wpbk-row wpbk-ropts">
+                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-replace-admin"> 用包里的账号密码替换本站账号（勾选后恢复完自动以包内管理员身份登录，无需手动重登）</label>
+                    </p>
+                    <p class="wpbk-row wpbk-ropts">
+                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-reset"> 重置式恢复（先删掉包里没有的旧文件与旧表再导入，最接近全新效果；不可轻率使用）</label>
+                    </p>
+                </details>
                 <div id="wpbk-restore-progress" style="display:none">
                     <div class="wpbk-bar"><div id="wpbk-r-bar" style="width:0%"></div></div>
                     <p id="wpbk-r-text" class="wpbk-hint"></p>

@@ -543,7 +543,8 @@ class WPBK_Restore
         if (empty($s['db_tables'])) {
             // 保命：导入 SQL 里一条 DROP TABLE 都没扫到（异常包），绝不能清库
             WPBK_Util::log('重置式恢复：导入 SQL 里没有表清单，跳过旧表清理');
-            $s['phase'] = self::after_db_phase($s);
+            $s['phase'] = self::after_db_phase($s, true);
+            $s = self::users_after_db($s);
             return $s;
         }
         $tables = $wpdb->get_col('SHOW TABLES');
@@ -565,7 +566,8 @@ class WPBK_Restore
         } else {
             WPBK_Util::log('重置式恢复：没有包外旧表需要清理');
         }
-        $s['phase'] = self::after_db_phase($s);
+        $s['phase'] = self::after_db_phase($s, true);
+        $s = self::users_after_db($s);
         return $s;
     }
 
@@ -654,19 +656,73 @@ class WPBK_Restore
         }
         if ($done) {
             // reset_db 阶段内部有保护：包里没有表清单时绝不 DROP
-            $s['phase'] = !empty($s['opts']['reset']) ? 'reset_db' : self::after_db_phase($s);
+            $s['phase'] = !empty($s['opts']['reset']) ? self::after_db_phase($s, true) : self::after_db_phase($s);
+            $s = self::users_after_db($s);
         }
         return $s;
     }
 
-    /** 导库后的下一阶段：要保留本站账号就先进 users 写回，否则直接收尾 */
-    private static function after_db_phase(array $s)
+    /** 导库后的下一阶段：reset 未跑完 → 继续清库；保留本站账号 → users 写回；否则收尾 */
+    private static function after_db_phase(array $s, $from_reset = false)
     {
+        if (!$from_reset && !empty($s['opts']['reset'])) {
+            return 'reset_db';
+        }
         return (!empty($s['users_snapshot']) && empty($s['opts']['replace_admin'])) ? 'users' : 'finalize';
+    }
+
+    /** 导库完成的同一请求里处理账号：写回本站用户（会话几乎无缝）或种上包内管理员登录态（全程不用手动登录） */
+    private static function users_after_db(array $s)
+    {
+        if ($s['phase'] === 'users') {
+            try {
+                $s = self::writeback_users($s);
+            } catch (Throwable $e) {
+                WPBK_Util::log('恢复：账号写回中断（' . $e->getMessage() . '），保留断点续跑');
+            }
+        } elseif ($s['phase'] === 'finalize' && !empty($s['opts']['replace_admin'])) {
+            self::relogin_package_admin($s);
+        }
+        return $s;
+    }
+
+    /** 勾选了「用包里的账号替换」：给包里的管理员种登录 cookie，恢复完不用重新登录 */
+    private static function relogin_package_admin(array $s)
+    {
+        global $wpdb;
+        if (!function_exists('wp_set_auth_cookie') || headers_sent()) {
+            return false;
+        }
+        $cap_key = $wpdb->prefix . 'capabilities';
+        $uid = (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT u.ID FROM {$wpdb->users} u INNER JOIN {$wpdb->usermeta} m ON m.user_id = u.ID AND m.meta_key = %s"
+            . " WHERE m.meta_value LIKE %s ORDER BY u.ID ASC LIMIT 1",
+            $cap_key,
+            '%administrator%'
+        ));
+        if (!$uid) {
+            return false;
+        }
+        wp_clear_auth_cookie();
+        wp_set_auth_cookie($uid, true, is_ssl());
+        $s['reauth_user'] = $uid;
+        WPBK_Util::log('恢复：已登录包内管理员（用户 ' . $uid . '），恢复结束后无需重新登录');
+        return true;
     }
 
     /** 把导库前的本站用户与登录态写回：INSERT 整行覆盖包里的同 ID 用户，再恢复 capabilities 与会话令牌 */
     private static function step_users(array $s, $budget)
+    {
+        try {
+            $s = self::writeback_users($s);
+        } catch (Throwable $e) {
+            WPBK_Util::log('恢复：账号写回中断（' . $e->getMessage() . '），保留断点续跑');
+        }
+        return $s;
+    }
+
+    /** 一次性写回全部用户与元数据（站内用户量级通常几十个，毫秒级）；失败抛异常由调用方决定是否留断点 */
+    private static function writeback_users(array $s)
     {
         global $wpdb;
         $uf = WPBK_Util::tmp_dir() . '/restore-' . $s['id'] . '-users.json';
@@ -675,7 +731,6 @@ class WPBK_Restore
             $s['phase'] = 'finalize';
             return $s;
         }
-        $start = microtime(true);
         $users = array_values((array) ($data['users'] ?? []));
         $meta = array_values((array) ($data['meta'] ?? []));
 
@@ -691,9 +746,6 @@ class WPBK_Restore
             $wpdb->insert($wpdb->users, $row);
             $s['usr_pos']++;
             $s['users_restored']++;
-            if (microtime(true) - $start > $budget) {
-                return $s;
-            }
         }
 
         // 用户元数据：capabilities 决定谁能进后台，_session_tokens 决定当前登录是否还有效
@@ -706,9 +758,6 @@ class WPBK_Restore
                 'meta_value' => (string) $m['meta_value'],
             ]);
             $s['umeta_pos']++;
-            if (microtime(true) - $start > $budget) {
-                return $s;
-            }
         }
 
         @unlink($uf);
@@ -819,6 +868,7 @@ class WPBK_Restore
             'reset_deleted' => (int) ($s['rst_del'] ?? 0),
             'tables_dropped' => (int) ($s['tables_dropped'] ?? 0),
             'users_restored' => (int) ($s['users_restored'] ?? 0),
+            'reauth_user' => (int) ($s['reauth_user'] ?? 0),
             'errs' => array_slice($s['errs'], 0, 8),
             'db_errs' => array_slice($s['db_errs'], 0, 8),
             'note' => (string) ($s['note'] ?? ''),

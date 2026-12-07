@@ -36,3 +36,7 @@
 .wpbk-dirtbl code { font-size: 12px; }
 .wpbk-dirtbl tr.wpbk-req td { background: #f6f7f7; color: #50575e; }
 .wpbk-dirtbl tfoot td { position: sticky; bottom: 0; background: #f0f6fc; border-top: 2px solid #2271b1; z-index: 2; }
+.wpbk-adv { margin: 10px 0; }
+.wpbk-adv > summary { cursor: pointer; color: #2271b1; padding: 4px 0; }
+.wpbk-adv[open] > summary { margin-bottom: 6px; }
+.wpbk-adv .wpbk-ropts { flex-direction: column; gap: 8px; align-items: flex-start; }

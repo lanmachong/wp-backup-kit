@@ -366,6 +366,7 @@
   // 5. 恢复
   let restoring = false;
   let rDone = false;
+  let rReauth = false;
 
   function rPaint(d, opts) {
     opts = opts || {};
@@ -380,12 +381,21 @@
     if (d.phase === 'done') t = '恢复完成：' + d.written + ' 个文件、' + d.db_stmts + ' 条 SQL'
       + (d.reset_deleted ? '，清理旧文件 ' + d.reset_deleted + ' 个' : '')
       + (d.tables_dropped ? '，删旧表 ' + d.tables_dropped + ' 张' : '')
-      + (d.users_restored ? '，本站账号已保留（无需重新登录）' : '');
+      + (d.reauth_user ? '，已自动切换为包内管理员账号' : '')
+      + (d.users_restored && !d.reauth_user ? '，本站账号已保留（无需重新登录）' : '');
     if (d.phase === 'error') t = '恢复出错，已停下（可查看下面的日志）';
     if (d.errs && d.errs.length) t += ' · ' + d.errs.length + ' 个文件异常';
     if (d.db_errs && d.db_errs.length) t += ' · ' + d.db_errs.length + ' 条 SQL 报错';
     $('#wpbk-r-text').text(t);
     if (d.log && d.log.length) $('#wpbk-r-log').text(d.log.join('\n'));
+
+    // 替换账号模式：后端已为包内管理员种上登录 cookie，刷新页面换新 nonce 继续跑
+    if (d.reauth_user && ['users', 'finalize'].indexOf(d.phase) >= 0 && !rReauth) {
+      rReauth = true;
+      $('#wpbk-r-text').text('已自动登录包内管理员账号，页面刷新后继续恢复…');
+      setTimeout(function () { location.reload(); }, 1500);
+      return;
+    }
 
     if (d.phase === 'done' || d.phase === 'error') {
       restoring = false;
@@ -402,6 +412,7 @@
         if (d.errs && d.errs.length) msg += '\n文件异常：\n' + d.errs.slice(0, 5).join('\n');
         if (d.db_errs && d.db_errs.length) msg += '\nSQL 报错：\n' + d.db_errs.slice(0, 5).join('\n');
         if (d.note) msg += '\n' + d.note;
+        if (d.phase === 'done') msg += '\n\n提示：若前台仍跳到源站地址，是浏览器缓存了之前的 301 跳转，清一下浏览器缓存或用无痕窗口访问即可。';
         alert(msg);
       }
       if (d.phase === 'done' && opts.reload) {
@@ -460,13 +471,14 @@
       (files ? '文件' : '') + (files && db ? '和' : '') + (db ? '数据库' : '') + '。\n' +
       (reset ? '【重置式】会先删掉包里没有的旧文件与旧表再导入——旧主题、旧插件、旧媒体只要不在包里就会被清掉！\n' : '') +
       '这会替换现有内容和设置，无法撤销。\n' +
-      (db && repAdmin ? '注意：已勾选「用包里的账号密码替换本站管理员」，恢复后本站账号会被包里的账号取代，需要用源站的账号密码登录，中途页面会自动刷新一次。\n\n' : '\n') +
+      (db && repAdmin ? '注意：已勾选「用包里的账号密码替换本站账号」，恢复后以包内管理员身份自动登录（无需手动重登），本站原账号密码会被替换；中途页面会自动刷新一次。\n\n' : '\n') +
       '确定继续？';
     if (!confirm(warn)) return;
     if (!confirm('再确认一次：现在开始恢复 ' + file + '？')) return;
 
     restoring = true;
     rDone = false;
+    rReauth = false;
     $(this).prop('disabled', true);
     $('#wpbk-restore-abort').prop('disabled', false);
     $('#wpbk-restore-progress').show();
