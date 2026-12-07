@@ -160,6 +160,8 @@ class WPBK_Restore
                 'config' => !empty($opts['config']),
                 // 重置式恢复：先把「包里没有」的旧文件与旧表清掉，等效重置站点后再导入
                 'reset' => !empty($opts['reset']),
+                // 替换管理员：勾选后以包里的账号密码为准；默认保留本站账号与登录状态
+                'replace_admin' => !empty($opts['replace_admin']),
             ],
             'list_file' => $list,
             'list_off' => 0,
@@ -184,8 +186,30 @@ class WPBK_Restore
             'db_stmts' => 0,
             'db_errs' => [],
             'errs' => [],
+            // 保留本站管理员：用户表写回的断点游标
+            'usr_pos' => 0,
+            'umeta_pos' => 0,
+            'users_restored' => 0,
             'started' => time(),
         ];
+        // 保留本站管理员：导库前把当前用户表与登录态快照到文件（导库会整表替换 wp_users，
+        // 不留快照的话本站账号密码会跟着包里的库走，当前登录会话也会失效）
+        if (!empty($opts['db']) && empty($opts['replace_admin'])) {
+            global $wpdb;
+            $users = $wpdb->get_results(
+                "SELECT ID,user_login,user_pass,user_nicename,user_email,user_url,user_registered,user_activation_key,user_status,display_name FROM {$wpdb->users}",
+                ARRAY_A
+            );
+            $meta = $wpdb->get_results(
+                $wpdb->prepare("SELECT user_id,meta_key,meta_value FROM {$wpdb->usermeta} WHERE meta_key='_session_tokens' OR meta_key LIKE %s", '%capabilities'),
+                ARRAY_A
+            );
+            $uf = WPBK_Util::tmp_dir() . '/restore-' . $id . '-users.json';
+            if ($users && @file_put_contents($uf, json_encode(['users' => $users, 'meta' => $meta]))) {
+                $state['users_snapshot'] = count($users);
+                WPBK_Util::log('恢复：已快照本站 ' . count($users) . ' 个账号（含登录态），恢复完成后写回');
+            }
+        }
         self::save($state);
         WPBK_Util::log('恢复开始 ' . basename($zip) . ' 文件=' . ($opts['files'] ? '是' : '否') . ' 数据库=' . ($opts['db'] ? '是' : '否'));
         return $state;
@@ -208,6 +232,8 @@ class WPBK_Restore
                 $s = self::step_db($s, min($budget, 8));
             } elseif ($s['phase'] === 'reset_db') {
                 $s = self::step_reset_db($s, min($budget, 8));
+            } elseif ($s['phase'] === 'users') {
+                $s = self::step_users($s, $budget);
             } elseif ($s['phase'] === 'finalize') {
                 $s = self::finalize($s);
             }
@@ -504,7 +530,7 @@ class WPBK_Restore
         if (empty($s['db_tables'])) {
             // 保命：导入 SQL 里一条 DROP TABLE 都没扫到（异常包），绝不能清库
             WPBK_Util::log('重置式恢复：导入 SQL 里没有表清单，跳过旧表清理');
-            $s['phase'] = 'finalize';
+            $s['phase'] = self::after_db_phase($s);
             return $s;
         }
         $tables = $wpdb->get_col('SHOW TABLES');
@@ -526,7 +552,7 @@ class WPBK_Restore
         } else {
             WPBK_Util::log('重置式恢复：没有包外旧表需要清理');
         }
-        $s['phase'] = 'finalize';
+        $s['phase'] = self::after_db_phase($s);
         return $s;
     }
 
@@ -615,8 +641,66 @@ class WPBK_Restore
         }
         if ($done) {
             // reset_db 阶段内部有保护：包里没有表清单时绝不 DROP
-            $s['phase'] = !empty($s['opts']['reset']) ? 'reset_db' : 'finalize';
+            $s['phase'] = !empty($s['opts']['reset']) ? 'reset_db' : self::after_db_phase($s);
         }
+        return $s;
+    }
+
+    /** 导库后的下一阶段：要保留本站账号就先进 users 写回，否则直接收尾 */
+    private static function after_db_phase(array $s)
+    {
+        return (!empty($s['users_snapshot']) && empty($s['opts']['replace_admin'])) ? 'users' : 'finalize';
+    }
+
+    /** 把导库前的本站用户与登录态写回：INSERT 整行覆盖包里的同 ID 用户，再恢复 capabilities 与会话令牌 */
+    private static function step_users(array $s, $budget)
+    {
+        global $wpdb;
+        $uf = WPBK_Util::tmp_dir() . '/restore-' . $s['id'] . '-users.json';
+        $data = is_file($uf) ? json_decode((string) @file_get_contents($uf), true) : null;
+        if (!is_array($data)) {
+            $s['phase'] = 'finalize';
+            return $s;
+        }
+        $start = microtime(true);
+        $users = array_values((array) ($data['users'] ?? []));
+        $meta = array_values((array) ($data['meta'] ?? []));
+
+        // 用户表：按 ID 整行写回（ID 相同=覆盖包里同位用户；ID 不同=把本站账号补回去）
+        while ($s['usr_pos'] < count($users)) {
+            $u = $users[$s['usr_pos']];
+            $cols = ['ID', 'user_login', 'user_pass', 'user_nicename', 'user_email', 'user_url', 'user_registered', 'user_activation_key', 'user_status', 'display_name'];
+            $row = [];
+            foreach ($cols as $c) {
+                $row[$c] = isset($u[$c]) ? (string) $u[$c] : '';
+            }
+            $wpdb->delete($wpdb->users, ['ID' => (int) $row['ID']]);
+            $wpdb->insert($wpdb->users, $row);
+            $s['usr_pos']++;
+            $s['users_restored']++;
+            if (microtime(true) - $start > $budget) {
+                return $s;
+            }
+        }
+
+        // 用户元数据：capabilities 决定谁能进后台，_session_tokens 决定当前登录是否还有效
+        while ($s['umeta_pos'] < count($meta)) {
+            $m = $meta[$s['umeta_pos']];
+            $wpdb->delete($wpdb->usermeta, ['user_id' => (int) $m['user_id'], 'meta_key' => (string) $m['meta_key']]);
+            $wpdb->insert($wpdb->usermeta, [
+                'user_id' => (int) $m['user_id'],
+                'meta_key' => (string) $m['meta_key'],
+                'meta_value' => (string) $m['meta_value'],
+            ]);
+            $s['umeta_pos']++;
+            if (microtime(true) - $start > $budget) {
+                return $s;
+            }
+        }
+
+        @unlink($uf);
+        $s['phase'] = 'finalize';
+        WPBK_Util::log('恢复：已写回本站 ' . (int) $s['users_restored'] . ' 个账号与登录态（密码不变，无需重新登录）');
         return $s;
     }
 
@@ -653,13 +737,16 @@ class WPBK_Restore
     {
         global $wpdb;
 
-        // 源站域名与当前不同：只改 home/siteurl 这两条（正文里的旧域名不动，避免破坏序列化）
+        // 导库后 home/siteurl 一律写回当前地址——不管源站是不是别的域名，
+        // 库里的地址不指回本站，WP 的 canonical redirect 就会把访客跳去源站
         $note = '';
-        if (!empty($s['opts']['db']) && $s['src_url'] && $s['home'] && rtrim($s['src_url'], '/') !== rtrim($s['home'], '/')) {
+        if (!empty($s['opts']['db']) && $s['home']) {
             $wpdb->update($wpdb->options, ['option_value' => $s['home']], ['option_name' => 'home']);
             $wpdb->update($wpdb->options, ['option_value' => $s['home']], ['option_name' => 'siteurl']);
-            $note = '源站是 ' . $s['src_url'] . '，已把 home/siteurl 改成当前地址；正文与元数据里的旧域名未替换（会破坏序列化），需要的话用 WP-CLI search-replace。';
-            WPBK_Util::log('恢复：' . $note);
+            if ($s['src_url'] && rtrim($s['src_url'], '/') !== rtrim($s['home'], '/')) {
+                $note = '源站是 ' . $s['src_url'] . '，已把 home/siteurl 改成当前地址；正文与元数据里的旧域名未替换（会破坏序列化），需要的话用 WP-CLI search-replace。';
+                WPBK_Util::log('恢复：' . $note);
+            }
         }
 
         wp_cache_flush();
@@ -700,6 +787,8 @@ class WPBK_Restore
             }
         } elseif ($s['phase'] === 'reset_db') {
             $pct = 98;
+        } elseif ($s['phase'] === 'users') {
+            $pct = 98;
         } elseif ($s['phase'] === 'finalize') {
             $pct = 99;
         } elseif ($s['phase'] === 'done' || $s['phase'] === 'error') {
@@ -716,6 +805,7 @@ class WPBK_Restore
             'reset' => !empty($s['opts']['reset']),
             'reset_deleted' => (int) ($s['rst_del'] ?? 0),
             'tables_dropped' => (int) ($s['tables_dropped'] ?? 0),
+            'users_restored' => (int) ($s['users_restored'] ?? 0),
             'errs' => array_slice($s['errs'], 0, 8),
             'db_errs' => array_slice($s['db_errs'], 0, 8),
             'note' => (string) ($s['note'] ?? ''),

@@ -157,6 +157,8 @@ class WPBK_CLI
      * : 连 wp-config.php 一起恢复（换站时慎用）
      * [--reset]
      * : 重置式恢复——先删掉包里没有的旧文件与旧表再导入（旧主题/插件/媒体不在包里就会被清掉）
+     * [--replace-admin]
+     * : 用包里的账号密码替换本站管理员（默认保留本站账号密码与登录状态）
      * [--yes]
      * : 跳过确认
      */
@@ -171,6 +173,7 @@ class WPBK_CLI
             'db' => !isset($assoc['no-db']),
             'config' => isset($assoc['with-config']),
             'reset' => isset($assoc['reset']),
+            'replace_admin' => isset($assoc['replace-admin']),
         ];
         WP_CLI::confirm('恢复会用这个包覆盖本站' . ($opts['files'] ? '文件和' : '') . ($opts['db'] ? '数据库' : '')
             . ($opts['reset'] ? '，【重置式】会先删掉包里没有的旧文件与旧表' : '')

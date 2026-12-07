@@ -375,10 +375,12 @@
     if (d.phase === 'reset_files') t = '重置式恢复：清理包外旧文件（已删 ' + (d.reset_deleted || 0) + ' 个，详见日志）…';
     if (d.phase === 'db') t = '进度 ' + d.progress + '% · 导入数据库，已执行 ' + d.db_stmts + ' 条 SQL';
     if (d.phase === 'reset_db') t = '重置式恢复：清理包外旧表（已删 ' + (d.tables_dropped || 0) + ' 张）…';
+    if (d.phase === 'users') t = '写回本站账号与登录态（已恢复 ' + (d.users_restored || 0) + ' 个）…';
     if (d.phase === 'finalize') t = '收尾：刷新缓存、对齐域名…';
     if (d.phase === 'done') t = '恢复完成：' + d.written + ' 个文件、' + d.db_stmts + ' 条 SQL'
       + (d.reset_deleted ? '，清理旧文件 ' + d.reset_deleted + ' 个' : '')
-      + (d.tables_dropped ? '，删旧表 ' + d.tables_dropped + ' 张' : '');
+      + (d.tables_dropped ? '，删旧表 ' + d.tables_dropped + ' 张' : '')
+      + (d.users_restored ? '，本站账号已保留（无需重新登录）' : '');
     if (d.phase === 'error') t = '恢复出错，已停下（可查看下面的日志）';
     if (d.errs && d.errs.length) t += ' · ' + d.errs.length + ' 个文件异常';
     if (d.db_errs && d.db_errs.length) t += ' · ' + d.db_errs.length + ' 条 SQL 报错';
@@ -421,7 +423,7 @@
         }
         try { sessionStorage.removeItem('wpbk_r_resume'); } catch (err) {}
         rPaint(res.data, { alert: true, reload: true });
-        if (['reset_files', 'files', 'db', 'reset_db', 'finalize'].indexOf(res.data.phase) >= 0) {
+        if (['reset_files', 'files', 'db', 'reset_db', 'users', 'finalize'].indexOf(res.data.phase) >= 0) {
           setTimeout(rStep, 400);
         }
       })
@@ -451,13 +453,14 @@
     const db = $('#wpbk-r-db').is(':checked');
     const reset = $('#wpbk-r-reset').is(':checked');
     const snap = $('#wpbk-r-snap').is(':checked');
+    const repAdmin = $('#wpbk-r-replace-admin').is(':checked');
     if (!files && !db) { alert('至少要恢复文件或数据库中的一项'); return; }
     if (reset && !files) { alert('重置式恢复需要同时恢复文件（清残留是对着包里的清单清的）'); return; }
     const warn = '即将用「' + file + '」覆盖本站' +
       (files ? '文件' : '') + (files && db ? '和' : '') + (db ? '数据库' : '') + '。\n' +
       (reset ? '【重置式】会先删掉包里没有的旧文件与旧表再导入——旧主题、旧插件、旧媒体只要不在包里就会被清掉！\n' : '') +
       '这会替换现有内容和设置，无法撤销。\n' +
-      (db ? '注意：导数据库会挤掉当前登录会话，中途页面会自动刷新一次，重新登录后恢复自动从断点继续。\n\n' : '\n') +
+      (db && repAdmin ? '注意：已勾选「用包里的账号密码替换本站管理员」，恢复后本站账号会被包里的账号取代，需要用源站的账号密码登录，中途页面会自动刷新一次。\n\n' : '\n') +
       '确定继续？';
     if (!confirm(warn)) return;
     if (!confirm('再确认一次：现在开始恢复 ' + file + '？')) return;
@@ -470,15 +473,15 @@
     $('#wpbk-r-bar').css('width', '0%');
     $('#wpbk-r-log').text('');
     if (snap) {
-      snapRun(file, files, db, reset);
+      snapRun(file, files, db, reset, $('#wpbk-r-config').is(':checked') ? 1 : 0, repAdmin);
     } else {
-      restoreRun(file, files, db, reset, $('#wpbk-r-config').is(':checked') ? 1 : 0);
+      restoreRun(file, files, db, reset, $('#wpbk-r-config').is(':checked') ? 1 : 0, repAdmin);
     }
   });
 
   // 恢复前快照：先对当前站做一次完整备份并登记为恢复点，done 后自动接着跑恢复
-  function snapRun(file, files, db, reset, config) {
-    try { sessionStorage.setItem('wpbk_snap_pend', JSON.stringify({ file: file, files: files, db: db, reset: reset, config: config })); } catch (err) {}
+  function snapRun(file, files, db, reset, config, repAdmin) {
+    try { sessionStorage.setItem('wpbk_snap_pend', JSON.stringify({ file: file, files: files, db: db, reset: reset, config: config, repAdmin: repAdmin })); } catch (err) {}
     $('#wpbk-r-text').text('正在做恢复前快照（完整备份当前站，完成后自动开始恢复）…');
     post('wpbk_start', { profile: 'full', cap: 1920, trash: 0, backups: 0, snapshot: 1 })
       .done(function (res) {
@@ -486,12 +489,12 @@
           restoreFail(res.data && res.data.message || '快照启动失败');
           return;
         }
-        snapStep(file, files, db, reset, config);
+        snapStep(file, files, db, reset, config, repAdmin);
       })
       .fail(function () { restoreFail('快照启动请求失败'); });
   }
 
-  function snapStep(file, files, db, reset, config) {
+  function snapStep(file, files, db, reset, config, repAdmin) {
     post('wpbk_step')
       .done(function (res) {
         if (!res.success) { restoreFail((res.data && res.data.message) || '快照步骤失败'); return; }
@@ -503,23 +506,24 @@
           // 快照完成（后端已登记恢复点），接着跑真正的恢复
           try { sessionStorage.removeItem('wpbk_snap_pend'); } catch (err) {}
           $('#wpbk-r-text').text('快照完成，开始恢复…');
-          restoreRun(file, files, db, reset, config);
+          restoreRun(file, files, db, reset, config, repAdmin);
         } else if (d.phase === 'error') {
           restoreFail('快照失败：' + (d.error || '未知'));
         } else {
-          setTimeout(function () { snapStep(file, files, db, reset, config); }, 400);
+          setTimeout(function () { snapStep(file, files, db, reset, config, repAdmin); }, 400);
         }
       })
       .fail(function () { restoreFail('快照请求中断'); });
   }
 
-  function restoreRun(file, files, db, reset, config) {
+  function restoreRun(file, files, db, reset, config, repAdmin) {
     post('wpbk_restore_start', {
       file: file,
       files: files ? 1 : 0,
       db: db ? 1 : 0,
       config: config ? 1 : 0,
-      reset: reset ? 1 : 0
+      reset: reset ? 1 : 0,
+      replace_admin: repAdmin ? 1 : 0
     })
       .done(function (res) {
         if (!res.success) {
@@ -797,7 +801,7 @@
       if (!res.success || !res.data) return;
       const d = res.data;
       snapPaint(d.rollback);
-      if (['reset_files', 'files', 'db', 'reset_db', 'finalize'].indexOf(d.phase) >= 0) {
+      if (['reset_files', 'files', 'db', 'reset_db', 'users', 'finalize'].indexOf(d.phase) >= 0) {
         openTab('restore');
         restoring = true;
         $('#wpbk-restore-progress').show();
@@ -821,7 +825,7 @@
           $('#wpbk-restore-abort').prop('disabled', false);
           $('#wpbk-restore-progress').show();
           if (!p) { restoreFail('快照还在跑，但页面刷新丢了恢复参数；等快照跑完请在历史备份里手动选它恢复'); return; }
-          snapStep(p.file, p.files, p.db, p.reset, p.config);
+          snapStep(p.file, p.files, p.db, p.reset, p.config, p.repAdmin);
         });
       }
     });

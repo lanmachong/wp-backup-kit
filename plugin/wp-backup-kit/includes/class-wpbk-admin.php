@@ -241,6 +241,9 @@ class WPBK_Admin
                 <p class="wpbk-row wpbk-ropts">
                     <label class="wpbk-check"><input type="checkbox" id="wpbk-r-reset"> 重置式恢复（先删掉包里没有的旧文件与旧表再导入，最接近全新效果；不可轻率使用）</label>
                 </p>
+                <p class="wpbk-row wpbk-ropts">
+                    <label class="wpbk-check"><input type="checkbox" id="wpbk-r-replace-admin"> 用包里的账号密码替换本站管理员（默认不勾选：保留本站管理员账号密码与登录状态，恢复完不用重新登录、也不会跳到源站）</label>
+                </p>
                 <p class="wpbk-hint">默认不动 <code>wp-config.php</code>：它存的是本站数据库账号，换站恢复时用旧的会连不上库。</p>
                 <p class="wpbk-row">
                     <button class="button button-primary" id="wpbk-restore-go">开始恢复</button>
@@ -492,6 +495,7 @@ class WPBK_Admin
             'db' => !empty($_POST['db']),
             'config' => !empty($_POST['config']),
             'reset' => !empty($_POST['reset']),
+            'replace_admin' => !empty($_POST['replace_admin']),
         ];
         if (!$opts['files'] && !$opts['db']) {
             wp_send_json_error(['message' => '至少勾选「恢复文件」或「恢复数据库」']);
