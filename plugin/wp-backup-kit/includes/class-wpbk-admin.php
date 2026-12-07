@@ -112,14 +112,15 @@ class WPBK_Admin
                         </label>
                     <?php endforeach; ?>
                     <p class="wpbk-row">
-                        <label>图片最大边
+                        <label>母版大图
                             <select id="wpbk-cap">
-                                <option value="1600">1600px</option>
-                                <option value="1920" selected>1920px</option>
-                                <option value="2560">2560px</option>
+                                <option value="0" selected>不额外保留（包最小）</option>
+                                <option value="1600">补 ≤1600px</option>
+                                <option value="1920">补 ≤1920px</option>
+                                <option value="2560">补 ≤2560px</option>
                             </select>
                         </label>
-                        <span class="wpbk-hint">仅克隆包生效，避免把 2560 大图塞进小包</span>
+                        <span class="wpbk-hint">仅克隆包生效：页面实际用到的尺寸永远带上；这里决定是否再给每个附件补一张可编辑的大图（补了包体会变大）</span>
                     </p>
                     <p class="wpbk-row">
                         <label class="wpbk-check">
@@ -338,7 +339,7 @@ class WPBK_Admin
         if (!isset(WPBK_Scanner::profiles()[$cur])) {
             $cur = 'slim';
         }
-        $cap = (int) ($_POST['cap'] ?? 1920);
+        $cap = (int) ($_POST['cap'] ?? 0);
         $out = [];
         // 克隆包只认「前端真实引用」清单，没有清单就没有数字，不能拿 2 个文件糊弄人
         $hcache = WPBK_Harvester::cached($cap);
@@ -399,7 +400,7 @@ class WPBK_Admin
     public static function ajax_measure_start()
     {
         self::guard();
-        $cap = (int) ($_POST['cap'] ?? 1920);
+        $cap = (int) ($_POST['cap'] ?? 0);
         $h = new WPBK_Harvester($cap);
         $h->reset();
         WPBK_Harvester::clear_cache();
@@ -429,7 +430,7 @@ class WPBK_Admin
                 'refs' => (int) ($r['refs'] ?? 0),
             ]);
         }
-        $built = $h->build_keep_set();
+        $built = $h->build_keep_set((int) $m['cap']);
         $h->cache($built, ['pages' => (int) $r['pages'], 'refs' => (int) $r['refs']]);
         delete_option('wpbk_measure');
         $est = WPBK_Scanner::estimate('clone', $built['keep']);
@@ -471,7 +472,7 @@ class WPBK_Admin
         if (!isset(WPBK_Scanner::profiles()[$profile])) {
             wp_send_json_error(['message' => '未知模式']);
         }
-        $cap = (int) ($_POST['cap'] ?? 1920);
+        $cap = (int) ($_POST['cap'] ?? 0);
         // 恢复在跑时不许开备份：两边同时写文件会互相打架
         $rs = WPBK_Restore::get();
         if ($rs && in_array($rs['phase'] ?? '', ['files', 'db', 'finalize'], true)) {
@@ -867,6 +868,7 @@ class WPBK_Admin
                 'bytes' => WPBK_Util::bytes($manifest['counts']['bytes'] ?? 0),
                 'notes' => $manifest['notes'] ?? [],
                 'harvest' => $manifest['harvest'] ?? null,
+                'verify' => $manifest['verify'] ?? null,
                 'scope' => $manifest['scope'] ?? null,
                 'dirs' => self::dir_rollup($manifest['files'] ?? []),
             ] : null,

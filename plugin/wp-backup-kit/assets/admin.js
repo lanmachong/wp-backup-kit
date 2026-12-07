@@ -339,6 +339,10 @@
             msg += '范围：' + (s.picked === null ? '全站（按模式规则）' : s.picked.length + ' 个自选目录') +
               (s.include_trash ? ' + 媒体回收站' : '') + (s.include_backups ? ' + 其他备份包' : '') + '\n';
           }
+          if (m.verify) {
+            msg += '引用自检：' + m.verify.in_pack + '/' + m.verify.expected + ' 个页面引用文件在包内' +
+              (m.verify.missing_count ? '（缺 ' + m.verify.missing_count + ' 个）' : '') + '\n';
+          }
           if (m.dirs) {
             const keys = Object.keys(m.dirs).slice(0, 6);
             msg += '包内目录：' + keys.map(function (k) {

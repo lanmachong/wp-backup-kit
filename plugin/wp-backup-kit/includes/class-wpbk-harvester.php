@@ -292,48 +292,61 @@ class WPBK_Harvester
     }
 
     /**
-     * 从引用集生成 keep_set：每个附件只留一张，优先 ≤ cap 的最大宽度。
-     * 返回 ['wp-content/uploads/xxx' => true]
+     * 从引用集生成 keep_set。
+     *
+     * 0.1.38 起不再「每个附件只留一张」：页面 HTML 里写死的是具体尺寸的 URL
+     * （Elementor 的 _elementor_data 存的就是 -768x1024 这类地址），把引用的那张换成
+     * 另一张尺寸，恢复后前端照样 404。所以「页面请求过哪个文件，就带哪个文件」。
+     *
+     * $masters_cap > 0 时，额外给每个附件补一张可编辑的大图（母版/-scaled），
+     * 供恢复后在编辑器里换尺寸用；默认 0 = 不补，包最小。
      */
-    public function build_keep_set()
+    public function build_keep_set($masters_cap = 0)
     {
-        $refs = $this->refs();
+        $keep = [];
+        $stats = ['picked' => 0, 'dropped' => 0, 'bytes' => 0, 'masters' => 0, 'missing' => 0];
         $groups = [];
-        $loose = [];
-        foreach ($refs as $rel) {
+        foreach ($this->refs() as $rel) {
+            $rel = ltrim((string) $rel, '/');
+            // 兼容：万一把带前缀的地址塞进来（旧采集状态/手工导入），统一剥成 uploads 相对路径
+            if (strpos($rel, 'wp-content/uploads/') === 0) {
+                $rel = substr($rel, strlen('wp-content/uploads/'));
+            }
+            if ($rel === '') {
+                continue;
+            }
             $abs = WPBK_Util::abs('wp-content/uploads/' . $rel);
-            if (!file_exists($abs)) {
+            if (!is_file($abs)) {
+                $stats['missing']++;   // 库里引用了但磁盘上本来就没有，恢复后必然是 404，先记账
                 continue;
             }
+            $key = 'wp-content/uploads/' . $rel;
+            if (isset($keep[$key])) {
+                continue;
+            }
+            $keep[$key] = true;
+            $stats['picked']++;
+            $stats['bytes'] += (int) filesize($abs);
             $ext = strtolower(pathinfo($rel, PATHINFO_EXTENSION));
-            if (!in_array($ext, ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif'], true)) {
-                $loose[] = $rel; // 视频/PDF/SVG 原样带
-                continue;
+            if (in_array($ext, ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif'], true)) {
+                $groups[$this->base_of($rel)] = true;
             }
-            $groups[$this->base_of($rel)][] = $rel;
         }
 
-        $keep = [];
-        $stats = ['picked' => 0, 'dropped' => 0, 'bytes' => 0];
-        foreach ($groups as $base => $files) {
-            // 补齐磁盘上同 base 的全部尺寸（引用里可能只出现了小图）
-            foreach ($this->siblings($base) as $r) {
-                if (!in_array($r, $files, true)) {
-                    $files[] = $r;
+        if ($masters_cap > 0) {
+            foreach (array_keys($groups) as $base) {
+                $best = $this->pick_best($this->siblings($base), $masters_cap);
+                if (!$best) {
+                    continue;
                 }
+                $key = 'wp-content/uploads/' . $best;
+                if (isset($keep[$key])) {
+                    continue;
+                }
+                $keep[$key] = true;
+                $stats['masters']++;
+                $stats['bytes'] += (int) filesize(WPBK_Util::abs($key));
             }
-            $files = array_values(array_unique($files));
-            $best = $this->pick_best($files);
-            if ($best) {
-                $keep['wp-content/uploads/' . $best] = true;
-                $stats['picked']++;
-                $stats['bytes'] += (int) filesize(WPBK_Util::abs('wp-content/uploads/' . $best));
-                $stats['dropped'] += max(0, count($files) - 1);
-            }
-        }
-        foreach ($loose as $rel) {
-            $keep['wp-content/uploads/' . $rel] = true;
-            $stats['bytes'] += (int) filesize(WPBK_Util::abs('wp-content/uploads/' . $rel));
         }
         return ['keep' => $keep, 'stats' => $stats];
     }
@@ -372,8 +385,9 @@ class WPBK_Harvester
     }
 
     /** 候选里挑宽度最大的，但不超过 cap；全都超过则挑最小的 */
-    private function pick_best(array $files)
+    private function pick_best(array $files, $cap = null)
     {
+        $cap = $cap === null ? $this->cap : (int) $cap;
         $cands = [];
         foreach ($files as $rel) {
             $abs = WPBK_Util::abs('wp-content/uploads/' . $rel);
@@ -387,8 +401,8 @@ class WPBK_Harvester
         if (!$cands) {
             return null;
         }
-        $under = array_values(array_filter($cands, function ($c) {
-            return $c['w'] > 0 && $c['w'] <= $this->cap;
+        $under = array_values(array_filter($cands, function ($c) use ($cap) {
+            return $c['w'] > 0 && $c['w'] <= $cap;
         }));
         if ($under) {
             usort($under, function ($a, $b) {

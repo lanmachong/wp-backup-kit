@@ -22,7 +22,7 @@ class WPBK_CLI
     public function scan($args, $assoc)
     {
         $only = $assoc['profile'] ?? 'all';
-        $cap = (int) ($assoc['cap'] ?? 1920);
+        $cap = (int) ($assoc['cap'] ?? 0);
         $hcache = WPBK_Harvester::cached($cap);
         foreach (WPBK_Scanner::profiles() as $key => $p) {
             if ($only !== 'all' && $only !== $key) {
@@ -53,11 +53,11 @@ class WPBK_CLI
      *
      * ## OPTIONS
      * [--cap=<px>]
-     * : 单张图最大边，默认 1920
+     * : 额外补母版大图的最大边，0 = 不补（默认 0）
      */
     public function harvest($args, $assoc)
     {
-        $cap = (int) ($assoc['cap'] ?? 1920);
+        $cap = (int) ($assoc['cap'] ?? 0);
         $h = new WPBK_Harvester($cap);
         $h->reset();
         $guard = 0;
@@ -72,14 +72,14 @@ class WPBK_CLI
             }
         } while (!$r['done']);
 
-        $built = $h->build_keep_set();
+        $built = $h->build_keep_set($cap);
         $h->cache($built, ['pages' => $r['pages'], 'refs' => $r['refs']]);
         $bytes = 0;
         foreach ($built['keep'] as $rel => $_) {
             $abs = WPBK_Util::abs($rel);
             $bytes += is_file($abs) ? filesize($abs) : 0;
         }
-        WP_CLI::success(sprintf('保留 %d 张（丢 %d 个尺寸），共 %s；接着跑 wp wpbk scan 看整包体积', $built['stats']['picked'], $built['stats']['dropped'], WPBK_Util::bytes($bytes)));
+        WP_CLI::success(sprintf('保留 %d 个页面引用文件 + %d 张母版，共 %s；接着跑 wp wpbk scan 看整包体积', $built['stats']['picked'], (int) ($built['stats']['masters'] ?? 0), WPBK_Util::bytes($bytes)));
     }
 
     /**
@@ -89,7 +89,7 @@ class WPBK_CLI
      * [--profile=<profile>]
      * : full | slim | clone（默认 slim）
      * [--cap=<px>]
-     * : 克隆包图片最大边（默认 1920）
+     * : 克隆包额外补母版大图的最大边（默认 0 = 不补）
      * [--include-trash]
      * : 把媒体回收站（Media Cleaner 私有目录）也打进包，默认不打
      * [--include-backups]
@@ -100,7 +100,7 @@ class WPBK_CLI
     public function backup($args, $assoc)
     {
         $profile = $assoc['profile'] ?? 'slim';
-        $cap = (int) ($assoc['cap'] ?? 1920);
+        $cap = (int) ($assoc['cap'] ?? 0);
         $pick = isset($assoc['pick'])
             ? array_values(array_filter(array_map('trim', explode(',', (string) $assoc['pick']))))
             : null;

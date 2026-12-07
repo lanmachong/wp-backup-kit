@@ -115,13 +115,15 @@ class WPBK_Job
                         return self::status($job);
                     }
                     if ($r['done']) {
-                        $built = $h->build_keep_set();
+                        $built = $h->build_keep_set((int) $job['cap']);
                         $job['keep'] = $built['keep'];
                         $job['stats']['harvest'] = ['pages' => $r['pages'], 'refs' => $r['refs']] + $built['stats'];
                         $job['phase'] = 'list';
                         // 顺手把清单缓存给体检页，省一次全站重爬
                         $h->cache($built, ['pages' => $r['pages'], 'refs' => $r['refs']]);
-                        WPBK_Util::log('采集完成：' . $r['pages'] . ' 页 / ' . $r['refs'] . ' 引用 → 保留 ' . $built['stats']['picked'] . ' 张，' . WPBK_Util::bytes($built['stats']['bytes']));
+                        WPBK_Util::log('采集完成：' . $r['pages'] . ' 页 / ' . $r['refs'] . ' 引用 → 保留 '
+                            . $built['stats']['picked'] . ' 个引用文件 + ' . (int) ($built['stats']['masters'] ?? 0)
+                            . ' 张母版，' . WPBK_Util::bytes($built['stats']['bytes']));
                     }
                     self::save($job);
                     return self::status($job);
@@ -235,6 +237,14 @@ class WPBK_Job
                 't' => WPBK_Scanner::classify($e['n']),
             ];
         }
+        $verify = self::verify_refs($job, $entries);
+        $notes = self::notes($job);
+        if (is_array($verify)) {
+            $notes[] = $verify['missing_count'] === 0
+                ? '引用自检通过：采集到的 ' . $verify['expected'] . ' 个页面引用文件全部在包内。'
+                : '引用自检：' . $verify['missing_count'] . ' 个页面引用文件未能进包（例：'
+                    . implode('、', array_slice($verify['missing'], 0, 3)) . '），恢复后这些地址会 404。';
+        }
         $manifest = [
             'format' => 'wpbk-zip',
             'version' => WPBK_VERSION,
@@ -251,12 +261,13 @@ class WPBK_Job
             'counts' => ['files' => count($files), 'bytes' => $job['done_bytes']],
             'files' => $files,
             'harvest' => $job['stats']['harvest'] ?? null,
+            'verify' => $verify,
             'scope' => [
                 'include_trash' => !empty($job['trash']),
                 'include_backups' => !empty($job['backups']),
                 'picked' => is_array($job['pick']) ? $job['pick'] : null,
             ],
-            'notes' => self::notes($job),
+            'notes' => $notes,
         ];
         $size = $arch->finish($manifest);
 
@@ -290,13 +301,51 @@ class WPBK_Job
         return $job;
     }
 
+    /**
+     * 引用完整性自检：采集到的每一个引用文件，最后是否真的进了包。
+     * 克隆包最怕的就是「页面要的图没进包」，这一步把答案写进 manifest，
+     * 恢复页和体检页都能直接读，不用等人肉发现 404。
+     */
+    private static function verify_refs(array $job, array $entries)
+    {
+        $keep = is_array($job['keep'] ?? null) ? $job['keep'] : [];
+        if (!$keep) {
+            return null;
+        }
+        $have = [];
+        foreach ($entries as $e) {
+            $have[$e['n']] = true;
+        }
+        $missing = [];
+        foreach ($keep as $rel => $_) {
+            if (!isset($have[$rel])) {
+                $missing[] = $rel;
+            }
+        }
+        $out = [
+            'expected' => count($keep),
+            'in_pack' => count($keep) - count($missing),
+            'missing_count' => count($missing),
+            'missing' => array_slice($missing, 0, 20),
+        ];
+        if ($missing) {
+            WPBK_Util::log('引用自检：' . count($missing) . ' 个引用文件未进包，例：' . implode('、', array_slice($missing, 0, 3)));
+        }
+        return $out;
+    }
+
     private static function notes(array $job)
     {
         $n = [];
         if ($job['profile'] === 'clone') {
-            $n[] = '克隆包代码齐全（核心/插件/主题），可直接还原成能跑的站；图片只含前端被引用的那一张（限宽 ' . (int) $job['cap'] . 'px）。';
-            $n[] = '恢复后请执行「修剪附件元数据」，否则 srcset 仍会指向不存在的尺寸。';
-            $n[] = '不含母版原图：此包不能用于后续放大、改尺寸或重新裁切。';
+            $n[] = '克隆包代码齐全（核心/插件/主题），可直接还原成能跑的站。';
+            $n[] = '图片按页面实际请求的尺寸逐张打包（HTML 的 src/srcset/内联 style 与 uploads 内 CSS 的 url() 都算引用），恢复后不会再出现「引用的尺寸 404」。';
+            $n[] = 'uploads 下的 css/js/字体/json/svg 等运行时资源一律带上（Elementor 的 post-<id>.css 就在 uploads/elementor/css），否则页面会掉样式。';
+            if (!empty($job['cap'])) {
+                $n[] = '另按你的选择为每个附件补了一张 ≤' . (int) $job['cap'] . 'px 的母版大图，便于恢复后在编辑器里换尺寸。';
+            } else {
+                $n[] = '未补母版原图：包最小；若恢复后还要改图/放大，请勾「母版大图」重打一次。';
+            }
         }
         if ($job['profile'] === 'slim') {
             $n[] = '插件/主题/核心都在包内，站点可直接还原运行。';

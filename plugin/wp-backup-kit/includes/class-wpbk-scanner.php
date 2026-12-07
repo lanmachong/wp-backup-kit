@@ -109,6 +109,12 @@ class WPBK_Scanner
      */
     public static $picked = null;
 
+    /** 光栅图（能生成 -WxH 缩略图的那种） */
+    const RASTER_EXT = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp', 'tif', 'tiff', 'ico'];
+
+    /** 大件媒体：克隆包里也只按「页面引用」保留 */
+    const HEAVY_EXT = ['mp4', 'webm', 'mov', 'm4v', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'zip', 'rar'];
+
     /** 归档压缩率（实测：已压缩媒体 ≈1，PHP/CSS/JS ≈0.3），用于「预计包体」 */
     const RATIO = [
         self::T_MEDIA   => 0.99,
@@ -142,7 +148,7 @@ class WPBK_Scanner
             ],
             'clone' => [
                 'label' => '克隆包（最小）',
-                'desc'  => '代码齐全能直接跑，图片只留前端真正用到的那一张（每附件一张，限宽 1920），不含母版。',
+                'desc'  => '代码齐全能直接跑；uploads 里的 css/字体等运行时资源全带，图片按页面实际引用的尺寸逐张保留（不再压成一张），可另选是否补母版大图。',
                 'roots' => ['*'],
                 'types' => null,
             ],
@@ -333,8 +339,18 @@ class WPBK_Scanner
             return $type !== self::T_THUMB;
         }
 
-        // 克隆：代码/配置全留（不然恢复后跑不起来），图片只认采集清单里那一张
+        // 克隆：代码/配置全留（不然恢复后跑不起来）；图片按页面实际引用的尺寸保留
         if ($profile === 'clone') {
+            $type = self::classify($rel);
+            // uploads 下的 css/js/字体/json/map/svg 是插件或主题生成的运行时资源
+            // （Elementor 的 post-<id>.css、WooCommerce 的样式、自定义字体都在这里）。
+            // 它们体量小、丢了页面立刻变形，所以克隆包一律原样带，不走「引用清单」。
+            if ($type === self::T_MEDIA || $type === self::T_THUMB || $type === self::T_SCALED) {
+                $ext = strtolower(pathinfo($rel, PATHINFO_EXTENSION));
+                if (!in_array($ext, self::RASTER_EXT, true) && !in_array($ext, self::HEAVY_EXT, true)) {
+                    return true;
+                }
+            }
             if (is_array($keep_set) && isset($keep_set[$rel])) {
                 return true;
             }
