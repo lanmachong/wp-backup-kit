@@ -124,6 +124,7 @@ class WPBK_Restore
             return ['error' => '没有进行中的恢复任务'];
         }
         $start = microtime(true);
+        $prev = (string) $s['phase'];
         try {
             if ($s['phase'] === 'files') {
                 $s = self::step_files($s, $budget);
@@ -137,6 +138,16 @@ class WPBK_Restore
             $s['errs'][] = $e->getMessage();
             WPBK_Util::log('恢复异常：' . $e->getMessage());
         }
+        // 心跳：每步都留痕，中途被 PHP 致命错误打断时，日志的最后一条就是死亡现场
+        $no_progress = ((int) $s['idx'] === (int) ($s['hb'] ?? -1)) && (int) $s['idx'] > 0 && $s['phase'] === $prev;
+        if ($s['phase'] === 'error' && $prev !== 'error') {
+            WPBK_Util::log('恢复失败：' . implode('；', array_slice(array_merge($s['errs'], $s['db_errs']), 0, 3)));
+        } elseif ($s['phase'] !== $prev) {
+            WPBK_Util::log('恢复：进入阶段 ' . $s['phase'] . '（文件 ' . (int) $s['idx'] . '/' . (int) $s['total'] . '，SQL ' . (int) $s['db_stmts'] . ' 条）');
+        } elseif ($no_progress) {
+            WPBK_Util::log('恢复：本步无进展，仍在 ' . $s['phase'] . ' 阶段 文件 ' . (int) $s['idx'] . '/' . (int) $s['total'] . '——若连续出现请中止后重试');
+        }
+        $s['hb'] = (int) $s['idx'];
         self::save($s);
         return self::status($s);
     }
@@ -210,6 +221,9 @@ class WPBK_Restore
         }
         $eof = feof($fh);
         fclose($fh);
+        if ($n > 0) {
+            WPBK_Util::log('恢复：文件 ' . (int) $s['idx'] . '/' . (int) $s['total'] . '（本步写入 ' . $n . '，错误 ' . count($s['errs']) . '）');
+        }
         if ($eof) {
             $s['phase'] = !empty($s['opts']['db']) && $s['db_size'] > 0 ? 'db' : 'finalize';
         }
@@ -290,6 +304,9 @@ class WPBK_Restore
         $s['sql_buf'] = $done ? '' : $buffer;
         gzclose($fh);
         $wpdb->suppress_errors(false);
+        if ($stmts > 0) {
+            WPBK_Util::log('恢复：SQL ' . (int) $s['db_stmts'] . ' 条（本步 ' . $stmts . '，错误 ' . count($s['db_errs']) . '）');
+        }
 
         if ($done && trim($s['sql_buf']) !== '') {
             $sql = self::clean_sql($s['sql_buf']);
