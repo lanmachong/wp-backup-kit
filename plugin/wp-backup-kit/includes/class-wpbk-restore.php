@@ -678,7 +678,9 @@ class WPBK_Restore
             try {
                 $s = self::writeback_users($s);
             } catch (Throwable $e) {
-                WPBK_Util::log('恢复：账号写回中断（' . $e->getMessage() . '），保留断点续跑');
+                // 保底：写回中断时本站会话已随导库失效，种上包管理员登录态让恢复能继续跑完
+                WPBK_Util::log('恢复：账号写回中断（' . $e->getMessage() . '），先种包管理员登录态保底，断点稍后续跑');
+                self::relogin_package_admin($s);
             }
         } elseif ($s['phase'] === 'finalize' && !empty($s['opts']['replace_admin'])) {
             self::relogin_package_admin($s);
@@ -693,18 +695,23 @@ class WPBK_Restore
         if (!function_exists('wp_set_auth_cookie') || headers_sent()) {
             return false;
         }
-        $cap_key = $wpdb->prefix . 'capabilities';
-        $uid = (int) $wpdb->get_var($wpdb->prepare(
-            "SELECT u.ID FROM {$wpdb->users} u INNER JOIN {$wpdb->usermeta} m ON m.user_id = u.ID AND m.meta_key = %s"
-            . " WHERE m.meta_value LIKE %s ORDER BY u.ID ASC LIMIT 1",
-            $cap_key,
-            '%administrator%'
-        ));
+        // 注意 meta_key 前缀不能限定为 $wpdb->prefix：包带来的 usermeta 用的是源站前缀，
+        // 与本站 wp-config 定义的可能不同（跨站恢复的常态）
+        $uid = (int) $wpdb->get_var(
+            "SELECT u.ID FROM {$wpdb->users} u INNER JOIN {$wpdb->usermeta} m ON m.user_id = u.ID"
+            . " WHERE m.meta_key LIKE '%capabilities' AND m.meta_value LIKE '%administrator%'"
+            . " ORDER BY u.ID ASC LIMIT 1"
+        );
         if (!$uid) {
             return false;
         }
-        wp_clear_auth_cookie();
-        wp_set_auth_cookie($uid, true, is_ssl());
+        try {
+            wp_clear_auth_cookie();
+            wp_set_auth_cookie($uid, true, is_ssl());
+        } catch (Throwable $e) {
+            WPBK_Util::log('恢复：自动登录包内管理员失败（' . $e->getMessage() . '）');
+            return false;
+        }
         $s['reauth_user'] = $uid;
         WPBK_Util::log('恢复：已登录包内管理员（用户 ' . $uid . '），恢复结束后无需重新登录');
         return true;
