@@ -202,6 +202,10 @@ class WPBK_Dumper
                         continue;
                     }
                 }
+                // 打包就把本站地址剔除成占位符：恢复方换成本站地址，从源头消灭「跳回源站」
+                if ($table === $this->wpdb->options && isset($r[1], $r[2]) && in_array((string) $r[1], ['home', 'siteurl'], true)) {
+                    $r[2] = '__WPBK_HOME__';
+                }
                 $vals = [];
                 foreach ($r as $v) {
                     $vals[] = $this->val($v);

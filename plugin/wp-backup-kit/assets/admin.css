@@ -40,3 +40,31 @@
 .wpbk-adv > summary { cursor: pointer; color: #2271b1; padding: 4px 0; }
 .wpbk-adv[open] > summary { margin-bottom: 6px; }
 .wpbk-adv .wpbk-ropts { flex-direction: column; gap: 8px; align-items: flex-start; }
+
+/* ---- 恢复向导 ---- */
+.wpbk-wizard { background: #fff; border: 1px solid #dcdcde; border-radius: 8px; padding: 0 0 18px; margin: 16px 0; max-width: 860px; }
+.wpbk-stepper { display: flex; list-style: none; margin: 0; padding: 0; border-bottom: 1px solid #f0f0f1; background: #f6f7f7; border-radius: 8px 8px 0 0; }
+.wpbk-stepper li { flex: 1; display: flex; align-items: center; gap: 8px; padding: 14px 18px; color: #8c8f94; font-size: 13px; }
+.wpbk-stepper li i { font-style: normal; width: 24px; height: 24px; border-radius: 50%; background: #dcdcde; color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; flex: 0 0 auto; }
+.wpbk-stepper li.is-active { color: #1d2327; font-weight: 600; }
+.wpbk-stepper li.is-active i { background: #2271b1; }
+.wpbk-stepper li.is-done i { background: #00a32a; }
+.wpbk-step { padding: 20px 24px 4px; }
+.wpbk-step h2 { margin-top: 0; font-size: 17px; }
+.wpbk-field { margin: 14px 0; }
+.wpbk-field label, .wpbk-field-label { display: block; font-weight: 600; margin-bottom: 6px; }
+.wpbk-field select { min-width: 460px; max-width: 100%; }
+.wpbk-or { position: relative; text-align: center; margin: 18px 0; color: #8c8f94; font-size: 12px; }
+.wpbk-or::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 1px solid #f0f0f1; }
+.wpbk-or span { position: relative; background: #fff; padding: 0 12px; }
+.wpbk-summary { list-style: none; margin: 14px 0; padding: 0; border: 1px solid #f0f0f1; border-radius: 6px; overflow: hidden; }
+.wpbk-summary li { display: flex; gap: 14px; padding: 11px 14px; border-bottom: 1px solid #f0f0f1; font-size: 13px; }
+.wpbk-summary li:last-child { border-bottom: 0; }
+.wpbk-summary li b { flex: 0 0 88px; color: #50575e; font-weight: 600; }
+.wpbk-summary li span { color: #1d2327; }
+.wpbk-notice { border-left: 4px solid #00a32a; background: #fff; padding: 10px 14px; margin: 12px 0; box-shadow: 0 1px 1px rgba(0,0,0,.04); max-width: 860px; }
+.wpbk-notice p { margin: 4px 0; }
+.wpbk-notice-err { border-left-color: #d63638; }
+.wpbk-done-card { background: #f0faf1; border: 1px solid #b8e6bf; border-radius: 6px; padding: 14px 16px; margin: 14px 0; }
+.wpbk-done-card p { margin: 6px 0; }
+.wpbk-step .button-hero { font-size: 15px; padding: 4px 18px; height: auto; line-height: 2; }

@@ -5,6 +5,9 @@ class WPBK_Admin
 {
     const CAP = 'manage_options';
 
+    /** 打开面板时自愈产生的提示，渲染在恢复页顶部 */
+    private static $heal_notes = [];
+
     public static function init()
     {
         add_action('admin_menu', [__CLASS__, 'menu']);
@@ -72,6 +75,8 @@ class WPBK_Admin
         if (!current_user_can(self::CAP)) {
             wp_die('权限不足');
         }
+        // 打开面板先自愈：卡住的恢复收尾自动补跑、站点地址被冲回旧值自动纠偏
+        self::$heal_notes = WPBK_Restore::heal();
         $job = WPBK_Job::get();
         $history = get_option('wpbk_history', []);
         $space = WPBK_Util::space();
@@ -200,82 +205,115 @@ class WPBK_Admin
             </div><!-- /tab-backup -->
 
             <div id="wpbk-tab-restore" class="wpbk-pane" style="display:none">
-            <div class="wpbk-grid wpbk-grid-wide">
-            <div class="wpbk-card" id="wpbk-restore-card">
-                <h2>1. 恢复</h2>
-                <p class="wpbk-hint wpbk-err">恢复会覆盖本站现有文件和数据库，不可撤销。开始前请把当前站的备份包下载到本地留底。</p>
-                <p class="wpbk-row">
-                    <label for="wpbk-restore-file"><b>选择站上备份</b></label>
-                    <select id="wpbk-restore-file">
-                        <option value="">— 选择要恢复的包 —</option>
-                        <?php foreach ($history as $h) : ?>
-                            <?php if (file_exists($h['path'])) : ?>
-                                <option value="<?php echo esc_attr($h['file']); ?>">
-                                    <?php echo esc_html($h['file'] . ' · ' . WPBK_Util::bytes($h['size']) . ' · ' . date_i18n('m-d H:i', $h['time'])); ?>
-                                </option>
-                            <?php endif; ?>
-                        <?php endforeach; ?>
-                    </select>
-                </p>
-                <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" enctype="multipart/form-data" class="wpbk-row" id="wpbk-upload-form">
-                    <input type="hidden" name="action" value="wpbk_upload">
-                    <input type="hidden" name="file" value="<?php echo esc_attr(basename((string) ($_GET['wpbk_file'] ?? ''))); ?>">
-                    <?php wp_nonce_field('wpbk_upload'); ?>
-                    <label for="wpbk-upload"><b>或上传备份包</b></label>
-                    <input type="file" id="wpbk-upload" name="zip" accept=".zip">
-                    <button class="button" type="submit" id="wpbk-upload-go">上传</button>
-                    <span class="wpbk-hint">上传后会出现在上面的列表里</span>
-                </form>
-                <div id="wpbk-up-progress" style="display:none">
-                    <div class="wpbk-bar"><div id="wpbk-up-fill" style="width:0%"></div></div>
-                    <p id="wpbk-up-text" class="wpbk-hint"></p>
+            <?php if (!empty(self::$heal_notes)) : ?>
+                <div class="wpbk-notice wpbk-notice-ok">
+                    <?php foreach (self::$heal_notes as $n) : ?><p><?php echo esc_html($n); ?></p><?php endforeach; ?>
                 </div>
-                <p class="wpbk-hint">点「开始恢复」即可：默认恢复 <b>文件 + 数据库</b>，恢复前自动快照（可回滚），并<b>保留本站账号密码与登录状态</b>——恢复完留在本站，不用重新登录。</p>
-                <p class="wpbk-row">
-                    <button class="button button-primary" id="wpbk-restore-go">开始恢复</button>
-                    <button class="button" id="wpbk-restore-abort" disabled>中止恢复</button>
-                    <span id="wpbk-restore-est" class="wpbk-hint"></span>
-                </p>
-                <details class="wpbk-adv">
-                    <summary><b>高级选项</b>（一般不用动）</summary>
-                    <p class="wpbk-row wpbk-ropts">
-                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-files" checked> 恢复文件</label>
-                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-db" checked> 恢复数据库</label>
-                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-config"> 恢复 wp-config.php（它存的是本站数据库账号，换站恢复勾了会连不上库）</label>
+            <?php endif; ?>
+            <div class="wpbk-wizard" id="wpbk-restore-card" data-step="1">
+                <ol class="wpbk-stepper">
+                    <li class="is-active" data-step-dot="1"><i>1</i><span>选择备份包</span></li>
+                    <li data-step-dot="2"><i>2</i><span>确认内容</span></li>
+                    <li data-step-dot="3"><i>3</i><span>恢复与结果</span></li>
+                </ol>
+
+                <section class="wpbk-step" data-step-pane="1">
+                    <h2>选择要恢复的备份包</h2>
+                    <p class="wpbk-hint">本站的包、别的站的包都可以。恢复后站点地址会自动对回本站，不会跳回原来那个站。</p>
+                    <div class="wpbk-field">
+                        <label for="wpbk-restore-file">站上已有的备份</label>
+                        <select id="wpbk-restore-file">
+                            <option value="">— 选择要恢复的包 —</option>
+                            <?php foreach ($history as $h) : ?>
+                                <?php if (file_exists($h['path'])) : ?>
+                                    <option value="<?php echo esc_attr($h['file']); ?>" data-size="<?php echo esc_attr(WPBK_Util::bytes($h['size'])); ?>">
+                                        <?php echo esc_html($h['file'] . ' · ' . WPBK_Util::bytes($h['size']) . ' · ' . date_i18n('m-d H:i', $h['time'])); ?>
+                                    </option>
+                                <?php endif; ?>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <div class="wpbk-or"><span>或者上传一个包</span></div>
+                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" enctype="multipart/form-data" id="wpbk-upload-form">
+                        <input type="hidden" name="action" value="wpbk_upload">
+                        <input type="hidden" name="file" value="<?php echo esc_attr(basename((string) ($_GET['wpbk_file'] ?? ''))); ?>">
+                        <?php wp_nonce_field('wpbk_upload'); ?>
+                        <label for="wpbk-upload" class="wpbk-field-label">选择 zip 文件</label>
+                        <input type="file" id="wpbk-upload" name="zip" accept=".zip">
+                        <button class="button" type="submit" id="wpbk-upload-go">上传</button>
+                        <span class="wpbk-hint">上传完成后会出现在上面的列表里</span>
+                    </form>
+                    <div id="wpbk-up-progress" style="display:none">
+                        <div class="wpbk-bar"><div id="wpbk-up-fill" style="width:0%"></div></div>
+                        <p id="wpbk-up-text" class="wpbk-hint"></p>
+                    </div>
+                    <p class="wpbk-row">
+                        <button class="button button-primary button-hero" id="wpbk-step-next">下一步：确认内容 →</button>
                     </p>
-                    <p class="wpbk-row wpbk-ropts">
-                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-snap" checked> 恢复前自动快照（效果不行可一键回滚，多花一次备份的时间）</label>
+                </section>
+
+                <section class="wpbk-step" data-step-pane="2" style="display:none">
+                    <h2>确认要恢复的内容</h2>
+                    <ul class="wpbk-summary">
+                        <li><b>备份包</b><span id="wpbk-sum-file">—</span></li>
+                        <li><b>恢复什么</b><span id="wpbk-sum-what">文件和数据库</span></li>
+                        <li><b>账号</b><span id="wpbk-sum-user">保留本站账号密码，恢复完成后自动登录，不用重新输密码</span></li>
+                        <li><b>安全网</b><span id="wpbk-sum-snap">恢复前自动快照，效果不满意可一键回到恢复前</span></li>
+                        <li><b>站点地址</b><span>自动对齐到当前站点，不会跳回原站</span></li>
+                    </ul>
+                    <details class="wpbk-adv">
+                        <summary>高级选项（默认配置最稳，一般不用动）</summary>
+                        <p class="wpbk-row wpbk-ropts">
+                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-files" checked> 恢复文件</label>
+                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-db" checked> 恢复数据库</label>
+                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-config"> 恢复 wp-config.php（它存的是本站数据库账号，换站恢复勾了会连不上库）</label>
+                        </p>
+                        <p class="wpbk-row wpbk-ropts">
+                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-snap" checked> 恢复前自动快照（效果不行可一键回滚，多花一次备份的时间）</label>
+                        </p>
+                        <p class="wpbk-row wpbk-ropts">
+                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-replace-admin"> 用包里的账号密码替换本站账号（恢复后自动以包内管理员身份登录）</label>
+                        </p>
+                        <p class="wpbk-row wpbk-ropts">
+                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-reset"> 重置式恢复（先删掉包里没有的旧文件与旧表再导入，最接近全新效果；不可轻率使用）</label>
+                        </p>
+                    </details>
+                    <p class="wpbk-row">
+                        <button class="button" id="wpbk-step-back">← 返回上一步</button>
+                        <button class="button button-primary button-hero" id="wpbk-restore-go">开始恢复</button>
+                        <span id="wpbk-restore-est" class="wpbk-hint"></span>
                     </p>
-                    <p class="wpbk-row wpbk-ropts">
-                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-replace-admin"> 用包里的账号密码替换本站账号（勾选后恢复完自动以包内管理员身份登录，无需手动重登）</label>
+                </section>
+
+                <section class="wpbk-step" data-step-pane="3" style="display:none">
+                    <h2 id="wpbk-r-title">恢复进行中</h2>
+                    <div id="wpbk-restore-progress">
+                        <div class="wpbk-bar"><div id="wpbk-r-bar" style="width:0%"></div></div>
+                        <p id="wpbk-r-text" class="wpbk-hint"></p>
+                    </div>
+                    <div id="wpbk-r-done" class="wpbk-done-card" style="display:none">
+                        <p id="wpbk-r-done-text"></p>
+                        <p id="wpbk-snap-info" class="wpbk-hint"></p>
+                        <p class="wpbk-row">
+                            <a class="button" id="wpbk-r-view" href="<?php echo esc_url(home_url('/')); ?>" target="_blank" rel="noopener">查看前台</a>
+                            <button class="button button-primary" id="wpbk-rollback" disabled>回到恢复前的状态</button>
+                            <button class="button" id="wpbk-snap-drop" disabled>删除快照记录</button>
+                        </p>
+                        <div id="wpbk-rollback-progress" style="display:none">
+                            <div class="wpbk-bar"><div id="wpbk-rb-bar" style="width:0%"></div></div>
+                            <p id="wpbk-rb-text" class="wpbk-hint"></p>
+                        </div>
+                    </div>
+                    <p class="wpbk-row">
+                        <button class="button" id="wpbk-restore-abort" disabled>中止恢复</button>
+                        <button class="button" id="wpbk-step-restart" style="display:none">重新选择备份包</button>
                     </p>
-                    <p class="wpbk-row wpbk-ropts">
-                        <label class="wpbk-check"><input type="checkbox" id="wpbk-r-reset"> 重置式恢复（先删掉包里没有的旧文件与旧表再导入，最接近全新效果；不可轻率使用）</label>
-                    </p>
-                </details>
-                <div id="wpbk-restore-progress" style="display:none">
-                    <div class="wpbk-bar"><div id="wpbk-r-bar" style="width:0%"></div></div>
-                    <p id="wpbk-r-text" class="wpbk-hint"></p>
-                    <pre id="wpbk-r-log" class="wpbk-log"></pre>
-                </div>
+                    <details class="wpbk-adv"><summary>运行日志</summary><pre id="wpbk-r-log" class="wpbk-log"></pre></details>
+                </section>
             </div>
 
             <div class="wpbk-card">
-                <h2>2. 恢复前快照（反悔用）</h2>
-                <p class="wpbk-hint">勾选「恢复前自动快照」开始恢复时，会先把当前站完整备份一份并登记在这里。恢复完觉得效果不行，点下面按钮就能回到恢复前的状态。</p>
-                <p id="wpbk-snap-info" class="wpbk-hint">查询中…</p>
-                <p class="wpbk-row">
-                    <button class="button button-primary" id="wpbk-rollback" disabled>回到恢复前的状态</button>
-                    <button class="button" id="wpbk-snap-drop" disabled>删除快照记录</button>
-                </p>
-                <div id="wpbk-rollback-progress" style="display:none">
-                    <div class="wpbk-bar"><div id="wpbk-rb-bar" style="width:0%"></div></div>
-                    <p id="wpbk-rb-text" class="wpbk-hint"></p>
-                </div>
-            </div>
-
-            <div class="wpbk-card">
-                <h2>3. 恢复后工具</h2>
+                <h2>恢复后工具</h2>
                 <p>克隆包恢复后，必须修剪附件元数据，否则页面 srcset 会继续请求不存在的尺寸（404 但版面不塌）。</p>
                 <p class="wpbk-row">
                     <button class="button" id="wpbk-prune">修剪附件元数据</button>
@@ -283,7 +321,6 @@ class WPBK_Admin
                 </p>
                 <div id="wpbk-prune-result" class="wpbk-result"></div>
             </div>
-            </div><!-- /grid -->
             </div><!-- /tab-restore -->
         </div>
         <?php

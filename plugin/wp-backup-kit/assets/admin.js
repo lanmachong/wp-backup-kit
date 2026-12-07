@@ -368,8 +368,57 @@
   let rDone = false;
   let rReauth = false;
 
+  // ---- 恢复向导：三步切换 ----
+  function setStep(n) {
+    const $card = $('#wpbk-restore-card');
+    if (!$card.length) return;
+    $card.attr('data-step', n);
+    $card.find('.wpbk-step').hide();
+    $card.find('[data-step-pane="' + n + '"]').show();
+    $card.find('.wpbk-stepper li').each(function () {
+      const s = parseInt($(this).attr('data-step-dot'), 10);
+      $(this).toggleClass('is-active', s === n).toggleClass('is-done', s < n);
+    });
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function refreshSummary() {
+    const files = $('#wpbk-r-files').is(':checked');
+    const db = $('#wpbk-r-db').is(':checked');
+    const snap = $('#wpbk-r-snap').is(':checked');
+    const rep = $('#wpbk-r-replace-admin').is(':checked');
+    const $opt = $('#wpbk-restore-file option:selected');
+    $('#wpbk-sum-file').text($('#wpbk-restore-file').val() ? $opt.text() : '—');
+    $('#wpbk-sum-what').text([files ? '文件' : '', db ? '数据库' : ''].filter(Boolean).join(' + ') || '（未选择）');
+    $('#wpbk-sum-user').text(rep
+      ? '用包里的账号密码，恢复后自动以包内管理员身份登录'
+      : '保留本站账号密码，恢复完成后自动登录，不用重新输密码');
+    $('#wpbk-sum-snap').text(snap
+      ? '恢复前自动快照，效果不满意可一键回到恢复前'
+      : '未开启快照——恢复后无法一键回滚');
+  }
+
+  $(function () {
+    if (!$('#wpbk-restore-card').length) return;
+    $('#wpbk-step-next').on('click', function () {
+      if (!$('#wpbk-restore-file').val()) { alert('先选一个备份包（或先上传一个）'); return; }
+      refreshSummary();
+      setStep(2);
+    });
+    $('#wpbk-step-back').on('click', function () { setStep(1); });
+    $('#wpbk-step-restart').on('click', function () { setStep(1); });
+    $('#wpbk-r-files, #wpbk-r-db, #wpbk-r-snap, #wpbk-r-replace-admin').on('change', refreshSummary);
+    refreshSummary();
+  });
+
   function rPaint(d, opts) {
     opts = opts || {};
+    setStep(3);
     $('#wpbk-restore-progress').show();
     $('#wpbk-r-bar').css('width', (d.progress || 0) + '%');
     let t = '进度 ' + d.progress + '% · 已写 ' + d.written + '/' + d.total + ' 个文件';
@@ -377,34 +426,45 @@
     if (d.phase === 'db') t = '进度 ' + d.progress + '% · 导入数据库，已执行 ' + d.db_stmts + ' 条 SQL';
     if (d.phase === 'reset_db') t = '重置式恢复：清理包外旧表（已删 ' + (d.tables_dropped || 0) + ' 张）…';
     if (d.phase === 'users') t = '写回本站账号与登录态（已恢复 ' + (d.users_restored || 0) + ' 个）…';
-    if (d.phase === 'finalize') t = '收尾：刷新缓存、对齐域名…';
-    if (d.phase === 'done') t = '恢复完成：' + d.written + ' 个文件、' + d.db_stmts + ' 条 SQL'
-      + (d.reset_deleted ? '，清理旧文件 ' + d.reset_deleted + ' 个' : '')
-      + (d.tables_dropped ? '，删旧表 ' + d.tables_dropped + ' 张' : '')
-      + (d.reauth_user ? '，已自动切换为包内管理员账号' : '')
-      + (d.users_restored && !d.reauth_user ? '，本站账号已保留（无需重新登录）' : '');
+    if (d.phase === 'finalize') t = '收尾：刷新缓存、对齐站点地址、重建登录态…';
+    if (d.phase === 'done') t = '恢复完成';
     if (d.phase === 'error') t = '恢复出错，已停下（可查看下面的日志）';
     if (d.errs && d.errs.length) t += ' · ' + d.errs.length + ' 个文件异常';
     if (d.db_errs && d.db_errs.length) t += ' · ' + d.db_errs.length + ' 条 SQL 报错';
     $('#wpbk-r-text').text(t);
     if (d.log && d.log.length) $('#wpbk-r-log').text(d.log.join('\n'));
 
-    // 替换账号模式：后端已为包内管理员种上登录 cookie，刷新页面换新 nonce 继续跑
-    if (d.reauth_user && ['users', 'finalize'].indexOf(d.phase) >= 0 && !rReauth) {
+    // 后端已重建登录 cookie（本站账号或包内管理员）：刷新页面换新 nonce 继续跑
+    if (d.reauth_user && !rReauth && !opts.noReauth) {
       rReauth = true;
-      $('#wpbk-r-text').text('已自动登录包内管理员账号，页面刷新后继续恢复…');
+      $('#wpbk-r-title').text('正在切换账号');
+      $('#wpbk-r-text').text('已自动登录（无需重新输密码），页面刷新后继续恢复…');
       setTimeout(function () { location.reload(); }, 1500);
       return;
     }
 
     if (d.phase === 'done' || d.phase === 'error') {
       restoring = false;
+      $('#wpbk-r-title').text(d.phase === 'done' ? '恢复完成' : '恢复出错');
       $('#wpbk-restore-go').prop('disabled', false);
-      $('#wpbk-restore-abort').prop('disabled', true);
+      $('#wpbk-restore-abort').prop('disabled', true).hide();
+      $('#wpbk-step-restart').show();
+      $('#wpbk-r-done').show();
+      $('#wpbk-r-bar').css('width', '100%');
+      if (d.phase === 'done') {
+        $('#wpbk-r-done-text').html(escapeHtml(
+          '已恢复 ' + (d.written || 0) + ' 个文件、' + (d.db_stmts || 0) + ' 条 SQL。'
+          + (d.reauth_user ? '已自动登录（不用重新输密码）。' : '')
+          + (d.reset_deleted ? '清理旧文件 ' + d.reset_deleted + ' 个。' : '')
+          + (d.tables_dropped ? '删旧表 ' + d.tables_dropped + ' 张。' : '')
+        ) + '<br>' + escapeHtml(d.note || ''));
+      } else {
+        $('#wpbk-r-done-text').text('恢复中途出错。可按下面的日志排查；若已恢复了大半，建议直接再恢复一次（支持断点续跑）。');
+      }
       if (d.phase === 'done' && d.rollback && d.rollback.available) {
         snapPaint(d.rollback);
-        t += '。不满意？可用「恢复前快照」一键回滚。';
-        $('#wpbk-r-text').text(t);
+      } else {
+        $('#wpbk-snap-info').text(d.phase === 'done' ? '本次恢复没有可用的自动快照（未勾选「恢复前自动快照」）。' : '');
       }
       if (opts.alert && !rDone) {
         rDone = true;
@@ -412,12 +472,15 @@
         if (d.errs && d.errs.length) msg += '\n文件异常：\n' + d.errs.slice(0, 5).join('\n');
         if (d.db_errs && d.db_errs.length) msg += '\nSQL 报错：\n' + d.db_errs.slice(0, 5).join('\n');
         if (d.note) msg += '\n' + d.note;
-        if (d.phase === 'done') msg += '\n\n提示：若前台仍跳到源站地址，是浏览器缓存了之前的 301 跳转，清一下浏览器缓存或用无痕窗口访问即可。';
+        if (d.phase === 'done') msg += '\n\n提示：若前台仍跳到旧地址，是浏览器缓存了之前的 301 跳转，清一下浏览器缓存或用无痕窗口访问即可。';
         alert(msg);
       }
-      if (d.phase === 'done' && opts.reload) {
-        setTimeout(function () { location.reload(); }, 1800);
-      }
+      // 完成后不再自动整页刷新：结果就展示在第三页，避免「刚进插件又在恢复」的错觉
+    } else {
+      $('#wpbk-r-title').text('恢复进行中');
+      $('#wpbk-r-done').hide();
+      $('#wpbk-restore-abort').prop('disabled', false).show();
+      $('#wpbk-step-restart').hide();
     }
   }
 
@@ -479,6 +542,9 @@
     restoring = true;
     rDone = false;
     rReauth = false;
+    setStep(3);
+    $('#wpbk-r-done').hide();
+    $('#wpbk-r-title').text('准备恢复');
     $(this).prop('disabled', true);
     $('#wpbk-restore-abort').prop('disabled', false);
     $('#wpbk-restore-progress').show();
@@ -630,6 +696,8 @@
     }
     $sel.val(f).trigger('change');
     openTab('restore');
+    refreshSummary();
+    setStep(2);
   });
 
   // ---------- tab 切换：备份 / 恢复 ----------
@@ -822,7 +890,8 @@
         rPaint(d, {});
         setTimeout(rStep, 300);
       } else if (d.phase === 'done') {
-        rPaint(d, {});
+        // 已完成：静态展示结果卡片即可，绝不自动刷新（防止「刚进插件又在恢复」的错觉）
+        rPaint(d, { noReauth: true });
         $('#wpbk-restore-progress').show();
       } else if (d.phase === 'none') {
         // 恢复还没开始但快照备份在跑（快照中途刷新过页面）：接管快照轮询，跑完自动续恢复
@@ -833,6 +902,7 @@
           try { p = JSON.parse(sessionStorage.getItem('wpbk_snap_pend') || 'null'); } catch (err) {}
           openTab('restore');
           restoring = true;
+          setStep(3);
           $('#wpbk-restore-go').prop('disabled', true);
           $('#wpbk-restore-abort').prop('disabled', false);
           $('#wpbk-restore-progress').show();

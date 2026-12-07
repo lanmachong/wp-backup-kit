@@ -50,6 +50,39 @@ class WPBK_Restore
         WPBK_Util::unlock('restore');
     }
 
+    /**
+     * 页面加载自愈（每次打开插件面板跑一次）：
+     * ① home/siteurl 被恢复包冲回旧值 → 立刻改回当前站（防「恢复完跳源站」）
+     * ② 上次恢复卡在账号/收尾阶段（前端断了）→ 服务端补跑，并返回说明文字给界面展示
+     */
+    public static function heal()
+    {
+        $notes = [];
+        $g = get_option('wpbk_align_guard');
+        if (is_array($g) && !empty($g['url']) && (time() - (int) ($g['t'] ?? 0)) < DAY_IN_SECONDS) {
+            $home = (string) get_option('home');
+            $site = (string) get_option('siteurl');
+            if ($home !== (string) $g['url'] || $site !== (string) $g['url']) {
+                update_option('home', $g['url']);
+                update_option('siteurl', $g['url']);
+                wp_cache_flush();
+                WPBK_Util::log('自愈：home/siteurl 与恢复目标不一致，已改回 ' . $g['url']);
+                $notes[] = '检测到站点地址被恢复包改回旧域名，已自动改回 ' . $g['url'] . '。';
+            }
+        }
+        $s = self::get();
+        if ($s && in_array($s['phase'], ['users', 'finalize'], true)) {
+            $hb = (int) ($s['hb'] ?? 0);
+            if ($hb && time() - $hb > 180) {
+                $s = self::step(8);
+                if (in_array($s['phase'], ['done', 'error'], true)) {
+                    $notes[] = '上次恢复在收尾阶段中断，已自动完成（' . $s['file'] . '）。';
+                }
+            }
+        }
+        return $notes;
+    }
+
     /** 读 manifest（只取需要的字段，23k 条文件清单不进内存） */
     public static function manifest($zip)
     {
@@ -190,6 +223,7 @@ class WPBK_Restore
             'usr_pos' => 0,
             'umeta_pos' => 0,
             'users_restored' => 0,
+            'actor_id' => (int) get_current_user_id(),
             'started' => time(),
         ];
         // 保留本站管理员：导库前把当前用户表与登录态快照到文件（导库会整表替换 wp_users，
@@ -613,6 +647,10 @@ class WPBK_Restore
         while (true) {
             $batch = self::take_statements($buffer);
             foreach ($batch as $sql) {
+                // 新包打包时把 home/siteurl 换成了占位符：导库时直接落成本站地址，源头不跳站
+                if (strpos($sql, '__WPBK_HOME__') !== false) {
+                    $sql = str_replace('__WPBK_HOME__', (string) $s['home'], $sql);
+                }
                 $wpdb->query($sql);
                 $err = (string) $wpdb->last_error;
                 if ($err !== '') {
@@ -649,16 +687,42 @@ class WPBK_Restore
         if ($done && trim($s['sql_buf']) !== '') {
             $sql = self::clean_sql($s['sql_buf']);
             if ($sql !== '') {
+                if (strpos($sql, '__WPBK_HOME__') !== false) {
+                    $sql = str_replace('__WPBK_HOME__', (string) $s['home'], $sql);
+                }
                 $wpdb->query($sql);
                 $s['db_stmts']++;
             }
             $s['sql_buf'] = '';
         }
         if ($done) {
+            // 导库一完成立刻对齐域名：不等收尾，前端断了也不会跳回源站
+            $s = self::align_home($s);
             // reset_db 阶段内部有保护：包里没有表清单时绝不 DROP
             $s['phase'] = !empty($s['opts']['reset']) ? self::after_db_phase($s, true) : self::after_db_phase($s);
             $s = self::users_after_db($s);
         }
+        return $s;
+    }
+
+    /** 把 home/siteurl 无条件写回当前站地址（旧包兼容 + 新包兜底）；同时登记自愈守卫 */
+    private static function align_home(array $s)
+    {
+        global $wpdb;
+        if (empty($s['opts']['db']) || empty($s['home'])) {
+            return $s;
+        }
+        $home = (string) $s['home'];
+        $wpdb->update($wpdb->options, ['option_value' => $home], ['option_name' => 'home']);
+        $wpdb->update($wpdb->options, ['option_value' => $home], ['option_name' => 'siteurl']);
+        // 自愈守卫：万一收尾没跑到，下次打开面板自动再对齐一次
+        update_option('wpbk_align_guard', ['url' => $home, 't' => time()], false);
+        if (!empty($s['src_url']) && rtrim($s['src_url'], '/') !== rtrim($home, '/')) {
+            $s['note'] = '源站是 ' . $s['src_url'] . '，已把 home/siteurl 改成当前地址；正文与元数据里的旧域名未替换（会破坏序列化），需要的话用 WP-CLI search-replace。';
+        } else {
+            $s['note'] = '已把 home/siteurl 对齐到当前地址。';
+        }
+        WPBK_Util::log('恢复：' . $s['note']);
         return $s;
     }
 
@@ -809,19 +873,8 @@ class WPBK_Restore
 
     private static function finalize(array $s)
     {
-        global $wpdb;
-
-        // 导库后 home/siteurl 一律写回当前地址——不管源站是不是别的域名，
-        // 库里的地址不指回本站，WP 的 canonical redirect 就会把访客跳去源站
-        $note = '';
-        if (!empty($s['opts']['db']) && $s['home']) {
-            $wpdb->update($wpdb->options, ['option_value' => $s['home']], ['option_name' => 'home']);
-            $wpdb->update($wpdb->options, ['option_value' => $s['home']], ['option_name' => 'siteurl']);
-            if ($s['src_url'] && rtrim($s['src_url'], '/') !== rtrim($s['home'], '/')) {
-                $note = '源站是 ' . $s['src_url'] . '，已把 home/siteurl 改成当前地址；正文与元数据里的旧域名未替换（会破坏序列化），需要的话用 WP-CLI search-replace。';
-                WPBK_Util::log('恢复：' . $note);
-            }
-        }
+        // 幂等兜底：正常路径在导库完成时已对齐过
+        $s = self::align_home($s);
 
         wp_cache_flush();
         if (function_exists('opcache_reset')) {
@@ -836,14 +889,46 @@ class WPBK_Restore
             }
             delete_option('wpbk_lock_job');
         }
+        // 恢复完成的最后一刻无条件重建当前操作者的登录态：
+        // 导库会冲掉会话令牌，重新种一次 cookie，恢复完不需要再输账号密码
+        $uid = 0;
+        if (!empty($s['opts']['db'])) {
+            $uid = !empty($s['opts']['replace_admin'])
+                ? self::relogin_package_admin()
+                : self::relogin_user((int) ($s['actor_id'] ?? 0));
+            if ($uid) {
+                $s['reauth_user'] = $uid;
+            }
+        }
         @unlink($s['db_file'] ?? '');
         @unlink($s['list_file'] ?? '');
         $s['phase'] = 'done';
-        $s['note'] = $note;
         $s['finished'] = time();
         WPBK_Util::log('恢复完成 ' . $s['file'] . '：文件 ' . $s['written'] . ' 个，SQL ' . $s['db_stmts'] . ' 条，错误 ' . count($s['errs']) . '/' . count($s['db_errs']));
         WPBK_Util::unlock('restore');
         return $s;
+    }
+
+    /** 给指定用户重建登录态（恢复完成后调用，避免用户被要求重新输密码） */
+    private static function relogin_user($uid)
+    {
+        global $wpdb;
+        $uid = (int) $uid;
+        if ($uid <= 0 || !function_exists('wp_set_auth_cookie') || headers_sent()) {
+            return 0;
+        }
+        if (!$wpdb->get_var($wpdb->prepare("SELECT ID FROM {$wpdb->users} WHERE ID = %d", $uid))) {
+            return 0;
+        }
+        try {
+            wp_clear_auth_cookie();
+            wp_set_auth_cookie($uid, true, is_ssl());
+        } catch (Throwable $e) {
+            WPBK_Util::log('恢复：重建登录态失败（' . $e->getMessage() . '）');
+            return 0;
+        }
+        WPBK_Util::log('恢复：已为当前账号重建登录态（用户 ' . $uid . '），无需重新登录');
+        return $uid;
     }
 
     public static function status(array $s)
