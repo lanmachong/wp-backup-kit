@@ -666,6 +666,15 @@ class WPBK_Restore
         if (function_exists('opcache_reset')) {
             @opcache_reset();
         }
+        // 导库把备份时的 wpbk_job / 锁原样带了回来（状态可能是「进行中」，心跳还是新的，
+        // 30 分钟内会挡住下一次恢复/回滚）。本插件与备份不允许并发，此刻清掉绝无误伤。
+        if (!empty($s['opts']['db'])) {
+            if (get_option('wpbk_job')) {
+                delete_option('wpbk_job');
+                WPBK_Util::log('恢复：清掉随库带回来的备份任务状态（防僵尸任务）');
+            }
+            delete_option('wpbk_lock_job');
+        }
         @unlink($s['db_file'] ?? '');
         @unlink($s['list_file'] ?? '');
         $s['phase'] = 'done';
