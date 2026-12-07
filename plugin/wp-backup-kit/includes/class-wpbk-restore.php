@@ -9,17 +9,33 @@ defined('ABSPATH') || exit;
  */
 class WPBK_Restore
 {
-    const OPTION = 'wpbk_restore';
+    /** 状态存文件而不是 wp_options：导库会用备份里的 options 表整表覆盖，
+     *  存库里会被冲掉（且对象缓存陈旧导致 update_option 失效），存文件免疫。 */
+    public static function state_file()
+    {
+        return WPBK_Util::tmp_dir() . '/restore-state.json';
+    }
 
     public static function get()
     {
-        $s = get_option(self::OPTION);
+        $f = self::state_file();
+        if (!is_file($f)) {
+            // 兼容旧版：状态还在 option 里就迁到文件
+            $old = get_option('wpbk_restore');
+            if (is_array($old)) {
+                self::save($old);
+                delete_option('wpbk_restore');
+                return $old;
+            }
+            return null;
+        }
+        $s = json_decode((string) file_get_contents($f), true);
         return is_array($s) ? $s : null;
     }
 
     public static function save(array $s)
     {
-        update_option(self::OPTION, $s, false);
+        @file_put_contents(self::state_file(), json_encode($s), LOCK_EX);
     }
 
     public static function clear()
@@ -29,7 +45,8 @@ class WPBK_Restore
             @unlink($s['list_file'] ?? '');
             @unlink($s['db_file'] ?? '');
         }
-        delete_option(self::OPTION);
+        @unlink(self::state_file());
+        delete_option('wpbk_restore');
         WPBK_Util::unlock('restore');
     }
 
@@ -416,7 +433,7 @@ class WPBK_Restore
         }
         @unlink($s['db_file'] ?? '');
         @unlink($s['list_file'] ?? '');
-        delete_option(self::OPTION);
+        @unlink(self::state_file());
         WPBK_Util::unlock('restore');
         WPBK_Util::log('恢复已中止');
     }

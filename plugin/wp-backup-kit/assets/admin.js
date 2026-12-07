@@ -403,17 +403,35 @@
     post('wpbk_restore_step')
       .done(function (res) {
         if (!res.success) {
-          rPaint({ phase: 'error', progress: 100, written: 0, total: 0, db_stmts: 0, db_errs: [], errs: [(res.data && res.data.message) || '步骤失败'] }, { alert: true });
+          const m = (res.data && res.data.message) || '';
+          // 导库覆盖 wp_usermeta（含 session tokens）会挤掉当前登录会话：403/nonce 失效
+          // 不是恢复失败，刷新页面重新登录后续跑（状态在服务端，断点续传）
+          if (res.status === 403 || /nonce|会话|expired/i.test(m)) { rResume(); return; }
+          rPaint({ phase: 'error', progress: 100, written: 0, total: 0, db_stmts: 0, db_errs: [], errs: [m || '步骤失败'] }, { alert: true });
           return;
         }
+        try { sessionStorage.removeItem('wpbk_r_resume'); } catch (err) {}
         rPaint(res.data, { alert: true, reload: true });
         if (['files', 'db', 'finalize'].indexOf(res.data.phase) >= 0) {
           setTimeout(rStep, 400);
         }
       })
       .fail(function () {
-        rPaint({ phase: 'error', progress: 100, written: 0, total: 0, db_stmts: 0, db_errs: [], errs: ['请求中断（可刷新页面查看进度）'] }, { alert: true });
+        // 网络/服务器抖动同理：刷新续跑；已重试过一次还失败才报真失败
+        rResume('请求中断');
       });
+  }
+
+  function rResume(why) {
+    let resumed = false;
+    try { resumed = sessionStorage.getItem('wpbk_r_resume') === '1'; } catch (err) {}
+    if (resumed) {
+      rPaint({ phase: 'error', progress: 100, written: 0, total: 0, db_stmts: 0, db_errs: [], errs: [(why ? why + '，且刷新后仍失败：' : '刷新后仍失败：') + '请重新登录后再进本页，恢复会从断点自动继续'] }, { alert: true });
+      return;
+    }
+    try { sessionStorage.setItem('wpbk_r_resume', '1'); } catch (err) {}
+    $('#wpbk-r-text').text('会话或连接中断（导数据库的正常现象），正在刷新页面继续…');
+    setTimeout(function () { location.reload(); }, 1200);
   }
 
   $('#wpbk-restore-go').on('click', function () {
@@ -425,7 +443,9 @@
     if (!files && !db) { alert('至少要恢复文件或数据库中的一项'); return; }
     const warn = '即将用「' + file + '」覆盖本站' +
       (files ? '文件' : '') + (files && db ? '和' : '') + (db ? '数据库' : '') + '。\n' +
-      '这会替换现有内容和设置，无法撤销。\n\n确定继续？';
+      '这会替换现有内容和设置，无法撤销。\n' +
+      (db ? '注意：导数据库会挤掉当前登录会话，中途页面会自动刷新一次，重新登录后恢复自动从断点继续。\n\n' : '\n') +
+      '确定继续？';
     if (!confirm(warn)) return;
     if (!confirm('再确认一次：现在开始恢复 ' + file + '？')) return;
 
