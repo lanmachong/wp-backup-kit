@@ -106,6 +106,11 @@ wp-content/...     按模式选出的文件
 
 ## 更新记录
 
+**0.1.42**（线上克隆提速：3 块并发）
+
+- 优化：推送默认 3 块并发（`curl_multi`）。串行实测只有 250KB/s——单块往返里 TCP 握手＋目标站写盘占了大部分时间；并发后 319MB 的包从约 21 分钟降到 7 分钟左右。没有 curl 扩展时自动退回串行，行为不变。
+- 顺带：并发里没被确认的块下次重推会覆盖同名分块，不会产生坏包（整包仍以 sha256 为准）。
+
 **0.1.41**（修 0.1.40 线上克隆连不上：REST 路由没注册）
 
 - 修复（致命）：`WPBK_Peer::init()` 原先挂在 `is_admin()` 分支里，而 REST 请求的 `is_admin()` 是 `false`，导致 `wpbk/v1/*` 路由根本没注册——对方连过来只会得到「No route was found matching the URL and request method」。现在不论前台、后台还是 REST 请求都会注册；`WPBK_Admin` / `WPBK_Updater` 仍只在后台加载。

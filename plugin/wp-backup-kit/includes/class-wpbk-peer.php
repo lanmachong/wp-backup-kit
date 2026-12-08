@@ -563,6 +563,21 @@ class WPBK_Peer
             if (microtime(true) - $start > $budget) {
                 break;
             }
+            // 先试 3 块并发（curl_multi）：单块往返里握手占了大部分时间，
+            // 串行实测只有 250KB/s，并发能到 3 倍以上。
+            $batch = self::push_batch($job, $secret, 3);
+            if (is_array($batch) && $batch) {
+                while (isset($batch[$job['seq']])) {
+                    $job['sent'] += (int) $batch[$job['seq']];
+                    $job['seq']++;
+                }
+                if ($job['seq'] % 25 < 3) {
+                    $job['log'][] = '已推 ' . $job['seq'] . '/' . $job['blocks'] . ' 块（' . WPBK_Util::bytes($job['sent']) . '）';
+                    $job['log'] = array_slice($job['log'], -8);
+                }
+                self::save_job($job);
+                continue;
+            }
             fseek($fh, $job['seq'] * $job['block']);
             $bin = fread($fh, $job['block']);
             if ($bin === false || $bin === '') {
@@ -618,6 +633,76 @@ class WPBK_Peer
             WPBK_Util::log('线上克隆：' . $job['file'] . ' 已送达 ' . $job['base']);
         }
         return self::public_job($job);
+    }
+
+    /**
+     * 并发推一批分块。返回 [seq => 字节数]（只含 HTTP 200 的块）；不可用时返回 null 退回串行。
+     * 目标站按 seq 命名落盘，乱序到达也没关系；没被确认的块下次重推会覆盖，无害。
+     */
+    private static function push_batch(array $job, $secret, $limit = 3)
+    {
+        if (!function_exists('curl_multi_init') || (defined('WPBK_TEST_NO_CURL') && WPBK_TEST_NO_CURL)) {
+            return null;
+        }
+        $url = self::endpoint($job['base'], '/push/chunk', $job['style']);
+        $fh = @fopen($job['path'], 'rb');
+        if (!$fh) {
+            return null;
+        }
+        $mh = curl_multi_init();
+        $hs = [];
+        for ($i = 0; $i < $limit; $i++) {
+            $seq = (int) $job['seq'] + $i;
+            if ($seq >= (int) $job['blocks']) {
+                break;
+            }
+            fseek($fh, $seq * (int) $job['block']);
+            $bin = fread($fh, (int) $job['block']);
+            if ($bin === false || $bin === '') {
+                break;
+            }
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_POST => true,
+                CURLOPT_POSTFIELDS => http_build_query([
+                    'key' => $secret, 'id' => $job['id'], 'seq' => $seq, 'data' => bin2hex($bin),
+                ]),
+                CURLOPT_HTTPHEADER => [
+                    'X-WPBK-Key: ' . $secret,
+                    'Accept: application/json',
+                    'Content-Type: application/x-www-form-urlencoded',
+                ],
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_CONNECTTIMEOUT => 15,
+                CURLOPT_TIMEOUT => 90,
+                CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_SSL_VERIFYHOST => 2,
+            ]);
+            curl_multi_add_handle($mh, $ch);
+            $hs[$seq] = [$ch, strlen($bin)];
+        }
+        fclose($fh);
+        if (!$hs) {
+            curl_multi_close($mh);
+            return null;
+        }
+        do {
+            $st = curl_multi_exec($mh, $running);
+            if ($running) {
+                curl_multi_select($mh, 1.0);
+            }
+        } while ($running && $st === CURLM_OK);
+        $ok = [];
+        foreach ($hs as $seq => $h) {
+            $code = (int) curl_getinfo($h[0], CURLINFO_HTTP_CODE);
+            if ($code === 200) {
+                $ok[$seq] = $h[1];
+            }
+            curl_multi_remove_handle($mh, $h[0]);
+            curl_close($h[0]);
+        }
+        curl_multi_close($mh);
+        return $ok;
     }
 
     private static function push_fail(array $job, $msg)
