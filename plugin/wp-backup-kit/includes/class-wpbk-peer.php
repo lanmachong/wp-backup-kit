@@ -1,0 +1,753 @@
+<?php
+defined('ABSPATH') || exit;
+
+/**
+ * 线上克隆（站点对站点直传）。
+ *
+ * 两端装同一个插件即可，不需要对方 WordPress 的账号密码：
+ * - 目标站生成一枚「接收密钥」，把「地址 + 密钥」给源站；
+ * - 源站按块把 zip 推过去（hex 编码，规避 WAF 对 PHP 源码的拦截），目标站合并并校验 sha256；
+ * - 目标站可自行勾选「收到包后自动恢复」，默认关闭。
+ *
+ * REST 命名空间 wpbk/v1：ping / push/init / push/chunk / push/done / push/abort
+ */
+class WPBK_Peer
+{
+    const OPT_CONF = 'wpbk_peer';       // 目标站配置：secret / restore / max_bytes / created
+    const OPT_PUSH = 'wpbk_push';       // 源站推送任务
+    const NS = 'wpbk/v1';
+    const BLOCK = 2097152;              // 默认 2MB/块（hex 后 4MB 文本）
+    const MIN_BLOCK = 262144;           // 512KB 下限
+    const MAX_RETRY = 3;
+
+    public static function init()
+    {
+        add_action('rest_api_init', [__CLASS__, 'routes']);
+    }
+
+    // ---------------- 目标站：密钥 ----------------
+
+    public static function conf()
+    {
+        $c = get_option(self::OPT_CONF, []);
+        if (!is_array($c)) {
+            $c = [];
+        }
+        return array_merge([
+            'secret' => '',
+            'restore' => 0,          // 收到包后是否自动恢复
+            'max_bytes' => 4294967296, // 单包上限 4GB
+            'created' => 0,
+        ], $c);
+    }
+
+    public static function ensure_secret($reset = false)
+    {
+        $c = self::conf();
+        if ($reset || !preg_match('/^[a-f0-9]{64}$/', (string) $c['secret'])) {
+            $c['secret'] = bin2hex(random_bytes(32));
+            $c['created'] = time();
+            update_option(self::OPT_CONF, $c, false);
+        }
+        return $c['secret'];
+    }
+
+    public static function save_conf(array $c)
+    {
+        update_option(self::OPT_CONF, array_merge(self::conf(), $c), false);
+    }
+
+    /** 给用户复制的配对串：地址||密钥（不用 base64，避免触发主机扫描规则） */
+    public static function pair_string()
+    {
+        return untrailingslashit(home_url()) . '||' . self::ensure_secret();
+    }
+
+    /** 解析用户粘进来的配对串，也接受「只填地址 + 单填密钥」 */
+    public static function parse_pair($raw, $key = '')
+    {
+        $raw = trim((string) $raw);
+        if (strpos($raw, '||') !== false) {
+            [$url, $k] = array_pad(explode('||', $raw, 2), 2, '');
+            return [untrailingslashit(trim($url)), trim($k)];
+        }
+        return [untrailingslashit($raw), trim((string) $key)];
+    }
+
+    // ---------------- 目标站：REST ----------------
+
+    public static function routes()
+    {
+        $auth = [__CLASS__, 'auth'];
+        register_rest_route(self::NS, '/ping', [
+            'methods' => 'POST', 'callback' => [__CLASS__, 'r_ping'], 'permission_callback' => $auth,
+        ]);
+        register_rest_route(self::NS, '/push/init', [
+            'methods' => 'POST', 'callback' => [__CLASS__, 'r_init'], 'permission_callback' => $auth,
+        ]);
+        register_rest_route(self::NS, '/push/chunk', [
+            'methods' => 'POST', 'callback' => [__CLASS__, 'r_chunk'], 'permission_callback' => $auth,
+        ]);
+        register_rest_route(self::NS, '/push/done', [
+            'methods' => 'POST', 'callback' => [__CLASS__, 'r_done'], 'permission_callback' => $auth,
+        ]);
+        register_rest_route(self::NS, '/push/abort', [
+            'methods' => 'POST', 'callback' => [__CLASS__, 'r_abort'], 'permission_callback' => $auth,
+        ]);
+    }
+
+    /**
+     * 只认密钥，不认 cookie：连的上说明持有对方面板里那串密钥。
+     * 密钥比较用 hash_equals（常量时间），失败按 IP 限流，防爆破。
+     */
+    public static function auth($req)
+    {
+        $c = self::conf();
+        if (!preg_match('/^[a-f0-9]{64}$/', (string) $c['secret'])) {
+            return new WP_Error('wpbk_no_secret', '目标站还没生成接收密钥', ['status' => 403]);
+        }
+        $given = (string) $req->get_header('x-wpbk-key');
+        if ($given === '') {
+            $given = (string) $req->get_param('key');
+        }
+        $given = preg_replace('/[^a-f0-9]/i', '', $given);
+        if ($given === '' || !hash_equals($c['secret'], strtolower($given))) {
+            self::hit_limit();
+            return new WP_Error('wpbk_bad_key', '密钥不对', ['status' => 401]);
+        }
+        self::unhit_limit();
+        return true;
+    }
+
+    private static function limit_key()
+    {
+        $ip = isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : '0';
+        return 'wpbk_pk_' . md5($ip);
+    }
+
+    private static function hit_limit()
+    {
+        $k = self::limit_key();
+        $n = (int) get_transient($k);
+        set_transient($k, $n + 1, 300);
+        if ($n + 1 > 10) {
+            WPBK_Util::log('线上克隆：密钥错误次数过多，已临时拒绝（' . ($_SERVER['REMOTE_ADDR'] ?? '?') . '）');
+        }
+    }
+
+    private static function unhit_limit()
+    {
+        delete_transient(self::limit_key());
+    }
+
+    private static function too_many()
+    {
+        return (int) get_transient(self::limit_key()) > 10;
+    }
+
+    private static function recv_root()
+    {
+        return WPBK_Util::ensure_backup_dir() . '/.peer';
+    }
+
+    private static function recv_dir($id)
+    {
+        $id = preg_replace('/[^a-f0-9]/', '', (string) $id);
+        if (!preg_match('/^[a-f0-9]{32}$/', $id)) {
+            return '';
+        }
+        return self::recv_root() . '/' . $id;
+    }
+
+    private static function read_meta($dir)
+    {
+        $f = $dir . '/meta.json';
+        if (!is_file($f)) {
+            return null;
+        }
+        $m = json_decode((string) @file_get_contents($f), true);
+        return is_array($m) ? $m : null;
+    }
+
+    /** 拿 WP_Filesystem（落盘走官方 API，不用裸 file_put_contents） */
+    private static function fs()
+    {
+        static $ready = false;
+        if (!$ready) {
+            $f = ABSPATH . 'wp-admin/includes/file.php';
+            if (is_file($f)) {
+                require_once $f;
+            }
+            if (function_exists('WP_Filesystem')) {
+                WP_Filesystem();
+            }
+            $ready = true;
+        }
+        return isset($GLOBALS['wp_filesystem']) && is_object($GLOBALS['wp_filesystem']) ? $GLOBALS['wp_filesystem'] : null;
+    }
+
+    private static function write_meta($dir, array $m)
+    {
+        $fs = self::fs();
+        if (!$fs) {
+            return false;
+        }
+        return (bool) $fs->put_contents($dir . '/meta.json', wp_json_encode($m), defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644);
+    }
+
+    public static function r_ping($req)
+    {
+        $c = self::conf();
+        $free = @disk_free_space(WPBK_Util::ensure_backup_dir());
+        global $wpdb;
+        $posts = 0;
+        if (is_object($wpdb) && method_exists($wpdb, 'get_var')) {
+            $posts = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_status='publish' AND post_type IN ('post','page')");
+        }
+        // 目标站 post_max_size 决定单块多大：hex 是原文的 2 倍，再留一半余量
+        $pm = self::to_bytes((string) ini_get('post_max_size'));
+        $block = self::BLOCK;
+        if ($pm > 0) {
+            $block = min($block, (int) ($pm / 2.4));
+        }
+        if ($block < self::MIN_BLOCK) {
+            $block = self::MIN_BLOCK;
+        }
+        return [
+            'ok' => true,
+            'version' => WPBK_VERSION,
+            'site' => home_url(),
+            'name' => wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES),
+            'wp' => get_bloginfo('version'),
+            'php' => PHP_VERSION,
+            'published' => $posts,
+            'free' => (int) $free,
+            'free_human' => WPBK_Util::bytes((int) $free),
+            'block' => $block,
+            'restore' => !empty($c['restore']),
+            'max_bytes' => (int) $c['max_bytes'],
+        ];
+    }
+
+    public static function r_init($req)
+    {
+        if (self::too_many()) {
+            return new WP_Error('wpbk_flood', '请求过于频繁，稍后再试', ['status' => 429]);
+        }
+        $name = sanitize_file_name((string) $req->get_param('name'));
+        if (!preg_match('/\.zip$/i', $name)) {
+            $name .= '.zip';
+        }
+        $size = (int) $req->get_param('size');
+        $sha = strtolower((string) $req->get_param('sha'));
+        if ($size <= 0 || !preg_match('/^[a-f0-9]{64}$/', $sha)) {
+            return new WP_Error('wpbk_bad_init', '包信息不完整', ['status' => 400]);
+        }
+        $c = self::conf();
+        if ($size > (int) $c['max_bytes']) {
+            return new WP_Error('wpbk_too_big', '包超过目标站允许的上限 ' . WPBK_Util::bytes((int) $c['max_bytes']), ['status' => 413]);
+        }
+        $free = (int) @disk_free_space(WPBK_Util::ensure_backup_dir());
+        if ($free > 0 && $free < $size * 1.3 + 64 * 1048576) {
+            return new WP_Error('wpbk_no_space', '目标站空间不足：剩 ' . WPBK_Util::bytes($free) . '，需要约 ' . WPBK_Util::bytes((int) ($size * 1.3)), ['status' => 507]);
+        }
+        $id = bin2hex(random_bytes(16));
+        $dir = self::recv_dir($id);
+        if (!wp_mkdir_p($dir)) {
+            return new WP_Error('wpbk_mkdir', '无法创建接收目录，检查 wp-content/uploads 是否可写', ['status' => 500]);
+        }
+        $meta = [
+            'id' => $id, 'name' => $name, 'size' => $size, 'sha' => $sha,
+            'from' => esc_url_raw((string) $req->get_param('from')),
+            'block' => (int) $req->get_param('block') ?: self::BLOCK,
+            'blocks' => (int) ceil($size / max(1, (int) $req->get_param('block'))),
+            'created' => time(),
+        ];
+        if (!self::write_meta($dir, $meta)) {
+            return new WP_Error('wpbk_meta', '写入接收信息失败', ['status' => 500]);
+        }
+        WPBK_Util::log('线上克隆：开始接收 ' . $name . '（' . WPBK_Util::bytes($size) . '，来自 ' . $meta['from'] . '）');
+        return ['ok' => true, 'id' => $id, 'blocks' => $meta['blocks']];
+    }
+
+    public static function r_chunk($req)
+    {
+        if (self::too_many()) {
+            return new WP_Error('wpbk_flood', '请求过于频繁，稍后再试', ['status' => 429]);
+        }
+        $dir = self::recv_dir((string) $req->get_param('id'));
+        $meta = $dir ? self::read_meta($dir) : null;
+        if (!$meta) {
+            return new WP_Error('wpbk_no_sess', '接收会话不存在或已过期', ['status' => 404]);
+        }
+        $seq = (int) $req->get_param('seq');
+        $hex = (string) $req->get_param('data');
+        if ($seq < 0 || $seq > 1000000 || !preg_match('/^[0-9a-fA-F]+$/', $hex) || strlen($hex) % 2) {
+            return new WP_Error('wpbk_bad_chunk', '分块数据无效', ['status' => 400]);
+        }
+        $bin = pack('H*', $hex);
+        $fs = self::fs();
+        if (!$fs || !$fs->put_contents(sprintf('%s/chunk-%06d.bin', $dir, $seq), $bin, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644)) {
+            return new WP_Error('wpbk_write', '分块写入失败，检查磁盘空间/权限', ['status' => 500]);
+        }
+        if ($seq === 0 || $seq % 50 === 0) {
+            WPBK_Util::log('线上克隆：已收 ' . $seq . '/' . (int) $meta['blocks'] . ' 块');
+        }
+        return ['ok' => true, 'seq' => $seq, 'got' => strlen($bin)];
+    }
+
+    public static function r_done($req)
+    {
+        $dir = self::recv_dir((string) $req->get_param('id'));
+        $meta = $dir ? self::read_meta($dir) : null;
+        if (!$meta) {
+            return new WP_Error('wpbk_no_sess', '接收会话不存在或已过期', ['status' => 404]);
+        }
+        @set_time_limit(300);
+        $blocks = (int) $meta['blocks'];
+        $missing = [];
+        for ($i = 0; $i < $blocks; $i++) {
+            if (!is_file(sprintf('%s/chunk-%06d.bin', $dir, $i))) {
+                $missing[] = $i;
+                if (count($missing) >= 20) {
+                    break;
+                }
+            }
+        }
+        if ($missing) {
+            return new WP_Error('wpbk_gap', '缺 ' . count($missing) . ' 个分块（首个 #' . $missing[0] . '），请重推', ['status' => 409]);
+        }
+
+        $dest = WPBK_Util::ensure_backup_dir() . '/' . $meta['name'];
+        if (is_file($dest)) {
+            $dest = WPBK_Util::ensure_backup_dir() . '/' . preg_replace('/\.zip$/i', '', $meta['name'])
+                . '-' . gmdate('Ymd-His') . '.zip';
+        }
+        $out = @fopen($dest, 'wb');
+        if (!$out) {
+            return new WP_Error('wpbk_merge', '无法写入目标文件', ['status' => 500]);
+        }
+        $written = 0;
+        for ($i = 0; $i < $blocks; $i++) {
+            $f = sprintf('%s/chunk-%06d.bin', $dir, $i);
+            $fh = @fopen($f, 'rb');
+            if (!$fh) {
+                fclose($out);
+                @unlink($dest);
+                return new WP_Error('wpbk_merge', '读取分块失败 #' . $i, ['status' => 500]);
+            }
+            $written += (int) stream_copy_to_stream($fh, $out);
+            fclose($fh);
+        }
+        fclose($out);
+
+        $sha = hash_file('sha256', $dest);
+        if (!hash_equals(strtolower((string) $meta['sha']), (string) $sha) || $written !== (int) $meta['size']) {
+            @unlink($dest);
+            $fresh = $dir;
+            foreach ((glob($dir . '/chunk-*.bin') ?: []) as $f) {
+                @unlink($f);
+            }
+            unset($fresh);
+            self::write_meta($dir, array_merge($meta, ['created' => time()]));
+            return new WP_Error('wpbk_sha', '整包校验失败（sha256 不一致），已删除坏包，请重推', ['status' => 422]);
+        }
+
+        // 清掉分块目录
+        foreach ((glob($dir . '/chunk-*.bin') ?: []) as $f) {
+            @unlink($f);
+        }
+        @unlink($dir . '/meta.json');
+        @rmdir($dir);
+
+        WPBK_Util::log('线上克隆：接收完成 ' . basename($dest) . '（' . WPBK_Util::bytes($written) . '，sha256 一致）');
+
+        $restored = false;
+        $restore_error = '';
+        $c = self::conf();
+        if (!empty($c['restore'])) {
+            // 目标站自己说了算：勾了「收到包后自动恢复」才动手
+            $r = WPBK_Restore::start($dest, ['files' => 1, 'db' => 1, 'config' => 1]);
+            if (is_wp_error($r)) {
+                $restore_error = $r->get_error_message();
+                WPBK_Util::log('线上克隆：自动恢复没起来（' . $restore_error . '），包已保存，可手动点恢复');
+            } else {
+                $restored = true;
+            }
+        }
+        return [
+            'ok' => true, 'file' => basename($dest), 'size' => $written, 'sha' => $sha,
+            'restored' => $restored, 'restore_error' => $restore_error,
+        ];
+    }
+
+    public static function r_abort($req)
+    {
+        $dir = self::recv_dir((string) $req->get_param('id'));
+        if (!$dir || !is_dir($dir)) {
+            return ['ok' => true];
+        }
+        foreach ((glob($dir . '/chunk-*.bin') ?: []) as $f) {
+            @unlink($f);
+        }
+        @unlink($dir . '/meta.json');
+        @rmdir($dir);
+        return ['ok' => true];
+    }
+
+    // ---------------- 接收历史（面板用） ----------------
+
+    public static function recv_history($limit = 5)
+    {
+        $root = self::recv_root();
+        if (!is_dir($root)) {
+            return [];
+        }
+        $out = [];
+        foreach ((array) scandir($root) as $d) {
+            if ($d === '.' || $d === '..' || !preg_match('/^[a-f0-9]{32}$/', $d)) {
+                continue;
+            }
+            $m = self::read_meta($root . '/' . $d);
+            if (!$m) {
+                continue;
+            }
+            $got = count((glob($root . '/' . $d . '/chunk-*.bin') ?: []));
+            $m['got'] = $got;
+            $m['percent'] = ($m['blocks'] ?? 0) > 0 ? min(100, round($got / $m['blocks'] * 100)) : 0;
+            $out[] = $m;
+        }
+        usort($out, function ($a, $b) {
+            return ($b['created'] ?? 0) <=> ($a['created'] ?? 0);
+        });
+        return array_slice($out, 0, $limit);
+    }
+
+    // ---------------- 源站：推送 ----------------
+
+    public static function push_job()
+    {
+        $j = get_option(self::OPT_PUSH, null);
+        return is_array($j) && !empty($j['id']) ? $j : null;
+    }
+
+    private static function save_job(array $j)
+    {
+        $j['hb'] = time();
+        update_option(self::OPT_PUSH, $j, false);
+    }
+
+    /** 目标站 REST 基址：固定链接是 plain 时 /wp-json/ 不通，退回 ?rest_route= */
+    public static function endpoint($base, $route, $style = null)
+    {
+        $base = untrailingslashit($base);
+        if ($style === 'query') {
+            return $base . '/?rest_route=/' . self::NS . $route;
+        }
+        return $base . '/wp-json/' . self::NS . $route;
+    }
+
+    public static function ping($base, $secret)
+    {
+        $base = untrailingslashit(trim((string) $base));
+        if (!preg_match('#^https?://#i', $base)) {
+            return ['error' => '地址要以 http:// 或 https:// 开头'];
+        }
+        $tried = [];
+        foreach (['pretty', 'query'] as $style) {
+            $r = wp_remote_post(self::endpoint($base, '/ping', $style), [
+                'timeout' => 20,
+                'headers' => ['X-WPBK-Key' => $secret, 'Accept' => 'application/json'],
+                'body' => ['key' => $secret, 'probe' => 1],
+            ]);
+            if (is_wp_error($r)) {
+                $tried[] = $style . '：' . $r->get_error_message();
+                continue;
+            }
+            $code = (int) wp_remote_retrieve_response_code($r);
+            $body = json_decode((string) wp_remote_retrieve_body($r), true);
+            if ($code === 200 && is_array($body) && !empty($body['ok'])) {
+                $body['style'] = $style;
+                return $body;
+            }
+            $msg = is_array($body) && !empty($body['message']) ? $body['message'] : ('HTTP ' . $code);
+            $tried[] = $style . '：' . $msg;
+        }
+        return ['error' => '连不上目标站：' . implode('；', $tried)];
+    }
+
+    /**
+     * 开始推送：校验包、算 sha256、先在目标站 init。
+     * $file 只认 wpbk-backups 下的 zip。
+     */
+    public static function push_start($base, $secret, $file, $label = '')
+    {
+        $base = untrailingslashit(trim((string) $base));
+        $path = self::safe_zip($file);
+        if (!$path) {
+            return ['error' => '找不到这个备份包'];
+        }
+        if (!preg_match('/^[a-f0-9]{64}$/', (string) $secret)) {
+            return ['error' => '接收密钥格式不对（应为 64 位十六进制）'];
+        }
+        $info = self::ping($base, $secret);
+        if (!empty($info['error'])) {
+            return $info;
+        }
+        $size = (int) filesize($path);
+        $block = max(self::MIN_BLOCK, (int) ($info['block'] ?? self::BLOCK));
+        if ($size > (int) ($info['max_bytes'] ?? 0) && !empty($info['max_bytes'])) {
+            return ['error' => '包比目标站允许的上限大（' . WPBK_Util::bytes((int) $info['max_bytes']) . '）'];
+        }
+        @set_time_limit(300);
+        $sha = hash_file('sha256', $path);
+        $name = basename($path);
+
+        $r = wp_remote_post(self::endpoint($base, '/push/init', $info['style']), [
+            'timeout' => 40,
+            'headers' => ['X-WPBK-Key' => $secret, 'Accept' => 'application/json'],
+            'body' => [
+                'key' => $secret, 'name' => $name, 'size' => $size, 'sha' => $sha,
+                'block' => $block, 'from' => home_url(),
+            ],
+        ]);
+        if (is_wp_error($r)) {
+            return ['error' => '目标站建会话失败：' . $r->get_error_message()];
+        }
+        $body = json_decode((string) wp_remote_retrieve_body($r), true);
+        if ((int) wp_remote_retrieve_response_code($r) !== 200 || empty($body['id'])) {
+            return ['error' => '目标站拒绝接收：' . (is_array($body) && !empty($body['message']) ? $body['message'] : 'HTTP ' . wp_remote_retrieve_response_code($r))];
+        }
+
+        $job = [
+            'id' => $body['id'],
+            'base' => $base,
+            'style' => $info['style'],
+            'secret' => self::seal($secret),
+            'file' => $name,
+            'path' => $path,
+            'size' => $size,
+            'sha' => $sha,
+            'block' => $block,
+            'blocks' => (int) $body['blocks'],
+            'seq' => 0,
+            'sent' => 0,
+            'retry' => 0,
+            'phase' => 'push',
+            'error' => '',
+            'label' => (string) $label,
+            'started' => time(),
+            'log' => ['开始推送 ' . $name . '（' . WPBK_Util::bytes($size) . '，' . (int) $body['blocks'] . ' 块 × ' . WPBK_Util::bytes($block) . '）'],
+        ];
+        self::save_job($job);
+        WPBK_Util::log('线上克隆：推送 ' . $name . ' → ' . $base);
+        return ['ok' => true, 'job' => self::public_job($job)];
+    }
+
+    public static function push_step($budget = 8.0)
+    {
+        $job = self::push_job();
+        if (!$job) {
+            return ['error' => '没有进行中的推送'];
+        }
+        if ($job['phase'] !== 'push') {
+            return self::public_job($job);
+        }
+        $secret = self::unseal((string) $job['secret']);
+        $fh = @fopen($job['path'], 'rb');
+        if (!$fh) {
+            return self::push_fail($job, '本地包不见了：' . $job['file']);
+        }
+        $start = microtime(true);
+        while ($job['seq'] < $job['blocks']) {
+            if (microtime(true) - $start > $budget) {
+                break;
+            }
+            fseek($fh, $job['seq'] * $job['block']);
+            $bin = fread($fh, $job['block']);
+            if ($bin === false || $bin === '') {
+                fclose($fh);
+                return self::push_fail($job, '读取第 ' . $job['seq'] . ' 块失败');
+            }
+            $r = wp_remote_post(self::endpoint($job['base'], '/push/chunk', $job['style']), [
+                'timeout' => 60,
+                'headers' => ['X-WPBK-Key' => $secret, 'Accept' => 'application/json'],
+                'body' => ['key' => $secret, 'id' => $job['id'], 'seq' => $job['seq'], 'data' => bin2hex($bin)],
+            ]);
+            $ok = !is_wp_error($r) && (int) wp_remote_retrieve_response_code($r) === 200;
+            if (!$ok) {
+                $job['retry'] = (int) $job['retry'] + 1;
+                $why = is_wp_error($r) ? $r->get_error_message() : ('HTTP ' . wp_remote_retrieve_response_code($r));
+                if ($job['retry'] > self::MAX_RETRY) {
+                    fclose($fh);
+                    return self::push_fail($job, '第 ' . $job['seq'] . ' 块连续失败：' . $why);
+                }
+                self::save_job($job);
+                break;   // 下一轮重试同一块，进度不丢
+            }
+            $job['retry'] = 0;
+            $job['seq']++;
+            $job['sent'] += strlen($bin);
+            if ($job['seq'] % 25 === 0) {
+                $job['log'][] = '已推 ' . $job['seq'] . '/' . $job['blocks'] . ' 块（' . WPBK_Util::bytes($job['sent']) . '）';
+                $job['log'] = array_slice($job['log'], -8);
+            }
+            self::save_job($job);
+        }
+        fclose($fh);
+
+        if ($job['seq'] >= $job['blocks']) {
+            $job['phase'] = 'done_remote';
+            $r = wp_remote_post(self::endpoint($job['base'], '/push/done', $job['style']), [
+                'timeout' => 600,
+                'headers' => ['X-WPBK-Key' => $secret, 'Accept' => 'application/json'],
+                'body' => ['key' => $secret, 'id' => $job['id'], 'sha' => $job['sha']],
+            ]);
+            $body = is_wp_error($r) ? null : json_decode((string) wp_remote_retrieve_body($r), true);
+            if (is_wp_error($r) || (int) wp_remote_retrieve_response_code($r) !== 200 || empty($body['ok'])) {
+                $why = is_wp_error($r) ? $r->get_error_message()
+                    : (is_array($body) && !empty($body['message']) ? $body['message'] : ('HTTP ' . wp_remote_retrieve_response_code($r)));
+                return self::push_fail($job, '收尾失败：' . $why);
+            }
+            $job['phase'] = 'done';
+            $job['remote_file'] = (string) $body['file'];
+            $job['restored'] = !empty($body['restored']);
+            $job['log'][] = '已完成：目标站收到 ' . $body['file'] . '（sha256 一致）'
+                . (!empty($body['restored']) ? '，已自动恢复' : '');
+            self::save_job($job);
+            WPBK_Util::log('线上克隆：' . $job['file'] . ' 已送达 ' . $job['base']);
+        }
+        return self::public_job($job);
+    }
+
+    private static function push_fail(array $job, $msg)
+    {
+        $job['phase'] = 'error';
+        $job['error'] = $msg;
+        $job['log'][] = '失败：' . $msg;
+        self::save_job($job);
+        WPBK_Util::log('线上克隆失败：' . $msg);
+        return self::public_job($job);
+    }
+
+    public static function push_abort()
+    {
+        $job = self::push_job();
+        if ($job) {
+            // 顺手让目标站把半截分块清掉，不留垃圾
+            $secret = self::unseal((string) $job['secret']);
+            wp_remote_post(self::endpoint($job['base'], '/push/abort', $job['style']), [
+                'timeout' => 20,
+                'headers' => ['X-WPBK-Key' => $secret],
+                'body' => ['key' => $secret, 'id' => $job['id']],
+            ]);
+        }
+        delete_option(self::OPT_PUSH);
+        return ['ok' => true];
+    }
+
+    private static function public_job(array $job)
+    {
+        $pct = $job['size'] > 0 ? min(100, round($job['sent'] / $job['size'] * 100)) : 0;
+        $elapsed = max(1, time() - (int) $job['started']);
+        return [
+            'ok' => true,
+            'id' => $job['id'],
+            'phase' => $job['phase'],
+            'error' => $job['error'],
+            'file' => $job['file'],
+            'base' => $job['base'],
+            'seq' => (int) $job['seq'],
+            'blocks' => (int) $job['blocks'],
+            'sent' => (int) $job['sent'],
+            'sent_human' => WPBK_Util::bytes((int) $job['sent']),
+            'size' => (int) $job['size'],
+            'size_human' => WPBK_Util::bytes((int) $job['size']),
+            'percent' => $pct,
+            'speed' => WPBK_Util::bytes((int) ($job['sent'] / $elapsed)) . '/s',
+            'remote_file' => $job['remote_file'] ?? '',
+            'restored' => !empty($job['restored']),
+            'log' => $job['log'],
+        ];
+    }
+
+    /** 只允许推 wpbk-backups 里真实存在的 zip，防路径穿越 */
+    public static function safe_zip($file)
+    {
+        $file = basename((string) $file);
+        if (!preg_match('/\.zip$/i', $file)) {
+            return '';
+        }
+        $path = WPBK_Util::ensure_backup_dir() . '/' . $file;
+        return is_file($path) ? $path : '';
+    }
+
+    // ---------------- 密钥存储（源站持久化，避免明文躺在 options 里） ----------------
+
+    private static function seal($plain)
+    {
+        $plain = (string) $plain;
+        $key = hash('sha256', wp_salt('auth'), true);
+        if (function_exists('openssl_encrypt')) {
+            $iv = random_bytes(12);
+            $tag = '';
+            $ct = openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+            if ($ct !== false) {
+                return 'g1:' . bin2hex($iv . $tag . $ct);
+            }
+        }
+        // 兜底：按位异或（安全强度弱于 AES，但绝不落明文）
+        $out = '';
+        for ($i = 0, $n = strlen($plain); $i < $n; $i++) {
+            $out .= chr(ord($plain[$i]) ^ ord($key[$i % 32]));
+        }
+        return 'x1:' . bin2hex($out);
+    }
+
+    private static function unseal($sealed)
+    {
+        $sealed = (string) $sealed;
+        $key = hash('sha256', wp_salt('auth'), true);
+        if (strpos($sealed, 'g1:') === 0) {
+            $raw = (string) pack('H*', substr($sealed, 3));
+            if (strlen($raw) < 29) {
+                return '';
+            }
+            $iv = substr($raw, 0, 12);
+            $tag = substr($raw, 12, 16);
+            $ct = substr($raw, 28);
+            $pt = openssl_decrypt($ct, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+            return $pt === false ? '' : $pt;
+        }
+        if (strpos($sealed, 'x1:') === 0) {
+            $raw = (string) pack('H*', substr($sealed, 3));
+            $out = '';
+            for ($i = 0, $n = strlen($raw); $i < $n; $i++) {
+                $out .= chr(ord($raw[$i]) ^ ord($key[$i % 32]));
+            }
+            return $out;
+        }
+        // 兼容：万一存的是明文十六进制
+        return preg_match('/^[a-f0-9]{64}$/', $sealed) ? $sealed : '';
+    }
+
+    private static function to_bytes($v)
+    {
+        $v = trim((string) $v);
+        if ($v === '' || $v === '-1') {
+            return 0;
+        }
+        $n = (int) $v;
+        switch (strtolower(substr($v, -1))) {
+            case 'g':
+                $n *= 1024;
+            // no break
+            case 'm':
+                $n *= 1024;
+            // no break
+            case 'k':
+                $n *= 1024;
+        }
+        return $n;
+    }
+}

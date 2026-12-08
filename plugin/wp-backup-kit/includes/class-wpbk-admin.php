@@ -12,7 +12,7 @@ class WPBK_Admin
     {
         add_action('admin_menu', [__CLASS__, 'menu']);
         add_action('admin_enqueue_scripts', [__CLASS__, 'assets']);
-        foreach (['wpbk_scan', 'wpbk_measure_start', 'wpbk_measure_step', 'wpbk_harvest_clear', 'wpbk_start', 'wpbk_step', 'wpbk_status', 'wpbk_abort', 'wpbk_prune', 'wpbk_verify', 'wpbk_restore_start', 'wpbk_restore_step', 'wpbk_restore_status', 'wpbk_restore_abort', 'wpbk_rollback', 'wpbk_rollback_drop', 'wpbk_up_init', 'wpbk_up_chunk', 'wpbk_up_done'] as $a) {
+        foreach (['wpbk_scan', 'wpbk_measure_start', 'wpbk_measure_step', 'wpbk_harvest_clear', 'wpbk_start', 'wpbk_step', 'wpbk_status', 'wpbk_abort', 'wpbk_prune', 'wpbk_verify', 'wpbk_restore_start', 'wpbk_restore_step', 'wpbk_restore_status', 'wpbk_restore_abort', 'wpbk_rollback', 'wpbk_rollback_drop', 'wpbk_up_init', 'wpbk_up_chunk', 'wpbk_up_done', 'wpbk_peer_info', 'wpbk_peer_secret', 'wpbk_peer_restore', 'wpbk_peer_test', 'wpbk_push_start', 'wpbk_push_step', 'wpbk_push_status', 'wpbk_push_abort'] as $a) {
             add_action('wp_ajax_' . $a, [__CLASS__, 'ajax_' . str_replace('wpbk_', '', $a)]);
         }
         add_action('admin_post_wpbk_download', [__CLASS__, 'download']);
@@ -92,6 +92,7 @@ class WPBK_Admin
             <h2 class="nav-tab-wrapper wpbk-tabs">
                 <a href="#wpbk-backup" class="nav-tab nav-tab-active" data-pane="backup">备份</a>
                 <a href="#wpbk-restore" class="nav-tab" data-pane="restore">恢复</a>
+                <a href="#wpbk-peer" class="nav-tab" data-pane="peer">线上克隆</a>
             </h2>
 
             <div id="wpbk-tab-backup" class="wpbk-pane">
@@ -323,6 +324,74 @@ class WPBK_Admin
                 <div id="wpbk-prune-result" class="wpbk-result"></div>
             </div>
             </div><!-- /tab-restore -->
+
+            <div id="wpbk-tab-peer" class="wpbk-pane" style="display:none">
+            <div class="wpbk-notice wpbk-notice-info">
+                <p>两台站都装同一个插件就行：<b>不需要对方的 WordPress 账号密码</b>，只靠下面这串「配对密钥」连接。密钥只用于收包，随时可以换掉。</p>
+            </div>
+            <div class="wpbk-grid wpbk-grid-wide">
+                <div class="wpbk-card">
+                    <h2>1. 让别的站推过来（本机作为目标站）</h2>
+                    <p class="wpbk-hint">在旧站的同一个插件的「线上克隆 → 推送到这里」里，粘贴下面这串配对串，整站就会直接传过来。本机现有的内容不会被替换，除非你打开下面的自动恢复。</p>
+                    <div class="wpbk-field">
+                        <label for="wpbk-pair">配对串（地址 + 密钥）</label>
+                        <div class="wpbk-inline">
+                            <input type="text" id="wpbk-pair" class="code" readonly onclick="this.select()" value="<?php echo esc_attr(WPBK_Peer::pair_string()); ?>">
+                            <button class="button" id="wpbk-pair-copy">复制</button>
+                            <button class="button" id="wpbk-pair-reset" title="换掉后旧的配对串立刻失效">换一个密钥</button>
+                        </div>
+                    </div>
+                    <p class="wpbk-row">
+                        <label class="wpbk-check">
+                            <input type="checkbox" id="wpbk-peer-restore" <?php echo !empty(WPBK_Peer::conf()['restore']) ? 'checked' : ''; ?>>
+                            收到包后自动恢复
+                        </label>
+                        <span class="wpbk-hint">默认关闭：包先落到「历史备份」，等你在「恢复」页自己点。打开则对方推完就立即导入（会覆盖本机内容与数据库）。</span>
+                    </p>
+                    <p class="wpbk-hint" id="wpbk-peer-meta">本机可用空间 <?php echo esc_html(WPBK_Util::bytes((int) @disk_free_space(WPBK_Util::ensure_backup_dir()))); ?>，单包上限 <?php echo esc_html(WPBK_Util::bytes((int) WPBK_Peer::conf()['max_bytes'])); ?>。</p>
+                    <h3>正在接收 / 最近接收</h3>
+                    <table class="widefat striped" id="wpbk-recv-table">
+                        <thead><tr><th>包名</th><th>来源</th><th>进度</th><th>体积</th><th>开始时间</th></tr></thead>
+                        <tbody></tbody>
+                    </table>
+                    <p class="wpbk-hint">对方推完才把包「收下」；中途断网不会留下半个包，最多留一部分分块，可以重推续上。</p>
+                </div>
+
+                <div class="wpbk-card">
+                    <h2>2. 把本机推到别的站（本机作为源站）</h2>
+                    <p class="wpbk-hint">先在目标站打开「线上克隆」页，复制它的配对串贴到这里。推送只传当前选中的备份包，不改变两台站的其它东西。</p>
+                    <div class="wpbk-field">
+                        <label for="wpbk-push-pair">目标站配对串</label>
+                        <div class="wpbk-inline">
+                            <input type="text" id="wpbk-push-pair" class="code" placeholder="https://新站.example.com||64 位十六进制密钥">
+                            <button class="button" id="wpbk-push-test">测试连接</button>
+                        </div>
+                    </div>
+                    <div class="wpbk-field">
+                        <label for="wpbk-push-file">要推送的包</label>
+                        <select id="wpbk-push-file">
+                            <option value="">— 选择备份包 —</option>
+                            <?php foreach ($history as $h) : ?>
+                                <?php if (file_exists($h['path'])) : ?>
+                                    <option value="<?php echo esc_attr($h['file']); ?>">
+                                        <?php echo esc_html($h['file'] . ' · ' . WPBK_Util::bytes($h['size']) . ' · ' . date_i18n('m-d H:i', $h['time'])); ?>
+                                    </option>
+                                <?php endif; ?>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+                    <p class="wpbk-row">
+                        <button class="button button-primary" id="wpbk-push-start">开始推送</button>
+                        <button class="button" id="wpbk-push-abort">中止并清理</button>
+                        <span class="wpbk-hint" id="wpbk-push-note"></span>
+                    </p>
+                    <div class="wpbk-bar"><div class="wpbk-bar-fill" id="wpbk-push-bar" style="width:0"></div></div>
+                    <p class="wpbk-hint" id="wpbk-push-text">还没开始。</p>
+                    <pre id="wpbk-push-log" class="wpbk-log"></pre>
+                    <p class="wpbk-hint">断点续传：中途失败或关掉页面，重新点「开始推送」会从那块继续，不用从头传。</p>
+                </div>
+            </div>
+            </div><!-- /tab-peer -->
         </div>
         <?php
     }
@@ -1001,5 +1070,100 @@ class WPBK_Admin
         }
         wp_safe_redirect(admin_url('admin.php?page=wpbk'));
         exit;
+    }
+    // ---------- 线上克隆 ----------
+
+    /** 接收端信息：配对串、是否自动恢复、接收中的会话、最近记录 */
+    public static function ajax_peer_info()
+    {
+        self::guard();
+        $c = WPBK_Peer::conf();
+        wp_send_json_success([
+            'pair' => WPBK_Peer::pair_string(),
+            'url' => untrailingslashit(home_url()),
+            'secret' => WPBK_Peer::ensure_secret(),
+            'restore' => !empty($c['restore']),
+            'max_human' => WPBK_Util::bytes((int) $c['max_bytes']),
+            'recv' => WPBK_Peer::recv_history(5),
+            'self_version' => WPBK_VERSION,
+            'free_human' => WPBK_Util::bytes((int) @disk_free_space(WPBK_Util::ensure_backup_dir())),
+        ]);
+    }
+
+    public static function ajax_peer_secret()
+    {
+        self::guard();
+        $secret = WPBK_Peer::ensure_secret(!empty($_POST['reset']));
+        wp_send_json_success(['secret' => $secret, 'pair' => WPBK_Peer::pair_string()]);
+    }
+
+    public static function ajax_peer_restore()
+    {
+        self::guard();
+        $on = !empty($_POST['on']);
+        WPBK_Peer::save_conf(['restore' => $on ? 1 : 0]);
+        wp_send_json_success(['restore' => $on]);
+    }
+
+    /** 源站：连过去看对方是谁、空间够不够 */
+    public static function ajax_peer_test()
+    {
+        self::guard();
+        [$url, $key] = WPBK_Peer::parse_pair($_POST['pair'] ?? '', $_POST['key'] ?? '');
+        if (!$url) {
+            wp_send_json_error(['message' => '请填目标站地址或粘贴配对串']);
+        }
+        if (!preg_match('/^[a-f0-9]{64}$/i', $key)) {
+            wp_send_json_error(['message' => '密钥格式不对：应为 64 位十六进制，从目标站「线上克隆」页复制整串']);
+        }
+        $info = WPBK_Peer::ping($url, strtolower($key));
+        if (!empty($info['error'])) {
+            wp_send_json_error(['message' => $info['error']]);
+        }
+        wp_send_json_success($info);
+    }
+
+    public static function ajax_push_start()
+    {
+        self::guard();
+        [$url, $key] = WPBK_Peer::parse_pair($_POST['pair'] ?? '', $_POST['key'] ?? '');
+        $file = (string) ($_POST['file'] ?? '');
+        $r = WPBK_Peer::push_start($url, strtolower($key), $file);
+        if (!empty($r['error'])) {
+            wp_send_json_error(['message' => $r['error']]);
+        }
+        wp_send_json_success($r['job']);
+    }
+
+    public static function ajax_push_step()
+    {
+        self::guard();
+        $budget = min(12.0, max(4.0, (float) ($_POST['budget'] ?? 8)));
+        $r = WPBK_Peer::push_step($budget);
+        if (!empty($r['error'])) {
+            wp_send_json_error(['message' => $r['error']]);
+        }
+        wp_send_json_success($r);
+    }
+
+    public static function ajax_push_status()
+    {
+        self::guard();
+        $job = WPBK_Peer::push_job();
+        if (!$job) {
+            wp_send_json_success(['phase' => 'idle']);
+        }
+        $r = WPBK_Peer::push_step(1.0);   // 顺带推进一小步，状态里也就能看到实时进度
+        if (!empty($r['error'])) {
+            wp_send_json_success(['phase' => 'idle', 'message' => $r['error']]);
+        }
+        wp_send_json_success($r);
+    }
+
+    public static function ajax_push_abort()
+    {
+        self::guard();
+        WPBK_Peer::push_abort();
+        wp_send_json_success(['phase' => 'idle']);
     }
 }

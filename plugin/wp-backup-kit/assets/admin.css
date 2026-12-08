@@ -68,3 +68,9 @@
 .wpbk-done-card { background: #f0faf1; border: 1px solid #b8e6bf; border-radius: 6px; padding: 14px 16px; margin: 14px 0; }
 .wpbk-done-card p { margin: 6px 0; }
 .wpbk-step .button-hero { font-size: 15px; padding: 4px 18px; height: auto; line-height: 2; }
+
+/* 线上克隆：配对串一行摆开，长串可横向滚 */
+.wpbk-inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.wpbk-inline input[type=text] { flex: 1 1 420px; min-width: 240px; font-family: Consolas, Menlo, monospace; font-size: 12px; }
+#wpbk-recv-table code, #wpbk-recv-table td { font-size: 12px; }
+#wpbk-tab-peer .wpbk-notice { margin: 0 0 14px; }

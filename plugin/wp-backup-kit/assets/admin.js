@@ -708,8 +708,9 @@
   function openTab(name) {
     $('.wpbk-tabs .nav-tab').removeClass('nav-tab-active')
       .filter('[data-pane="' + name + '"]').addClass('nav-tab-active');
-    $('#wpbk-tab-backup, #wpbk-tab-restore').hide();
+    $('#wpbk-tab-backup, #wpbk-tab-restore, #wpbk-tab-peer').hide();
     $('#wpbk-tab-' + name).show();
+    if (name === 'peer') peerInfo();
   }
   $(document).on('click', '.wpbk-tabs .nav-tab', function (e) {
     e.preventDefault();
@@ -985,5 +986,162 @@
       .fail(function () {
         $('#wpbk-update-note').html('<span class="wpbk-err">更新请求失败，请去插件页手动更新</span>');
       });
+  });
+
+  // ---------- 线上克隆：两端配对 / 分块推送 ----------
+  let pushBusy = false;
+
+  function peerInfo() {
+    post('wpbk_peer_info').done(function (r) {
+      if (!r.success) return;
+      const d = r.data;
+      $('#wpbk-pair').val(d.pair || '');
+      $('#wpbk-peer-restore').prop('checked', !!d.restore);
+      $('#wpbk-peer-meta').text('本机可用空间 ' + d.free_human + '，单包上限 ' + d.max_human
+        + '（插件 v' + d.self_version + '）。');
+      const $tb = $('#wpbk-recv-table tbody').empty();
+      if (!d.recv || !d.recv.length) {
+        $tb.append('<tr><td colspan="5" class="wpbk-hint">还没有接收记录。</td></tr>');
+        return;
+      }
+      d.recv.forEach(function (m) {
+        const t = new Date((m.created || 0) * 1000);
+        $tb.append($('<tr>')
+          .append($('<td>').text(m.name || '—'))
+          .append($('<td>').text((m.from || '').replace(/^https?:\/\//, '')))
+          .append($('<td>').text((m.percent || 0) + '%（' + (m.got || 0) + '/' + (m.blocks || 0) + ' 块）'))
+          .append($('<td>').text(human(m.size)))
+          .append($('<td>').text(t.toLocaleString())));
+      });
+    });
+  }
+
+  function copyText(text, $btn) {
+    const done = function () {
+      const old = $btn.text();
+      $btn.text('已复制');
+      setTimeout(function () { $btn.text(old); }, 1500);
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done, function () { fallback(); });
+    } else { fallback(); }
+    function fallback() {
+      const el = document.createElement('textarea');
+      el.value = text;
+      document.body.appendChild(el);
+      el.select();
+      try { document.execCommand('copy'); done(); } catch (e) { window.prompt('手动复制这串：', text); }
+      document.body.removeChild(el);
+    }
+  }
+
+  $(document).on('click', '#wpbk-pair-copy', function () {
+    copyText($('#wpbk-pair').val(), $(this));
+  });
+
+  $(document).on('click', '#wpbk-pair-reset', function () {
+    if (!confirm('换密钥后，旧配对串立刻失效（正在推的对方会断）。继续？')) return;
+    post('wpbk_peer_secret', { reset: 1 }).done(function (r) {
+      if (r.success) {
+        $('#wpbk-pair').val(r.data.pair);
+        $('#wpbk-push-note').text('本机密钥已更换，请把新配对串给要推过来的那台站。');
+      }
+    });
+  });
+
+  $(document).on('change', '#wpbk-peer-restore', function () {
+    const on = $(this).is(':checked');
+    post('wpbk_peer_restore', { on: on ? 1 : 0 }).done(function (r) {
+      if (!r.success) { alert('设置没保存成功，刷新后再试'); return; }
+      $('#wpbk-push-note').text(on ? '已开启：对方推完就自动恢复本机' : '已关闭：包会保存到历史备份，等你手动恢复');
+    });
+  });
+
+  $(document).on('click', '#wpbk-push-test', function () {
+    const $btn = $(this).prop('disabled', true).text('连接中…');
+    post('wpbk_peer_test', { pair: $('#wpbk-push-pair').val() })
+      .done(function (r) {
+        if (!r.success) {
+          $('#wpbk-push-note').html('<span class="wpbk-err">' + ((r.data && r.data.message) || '连接失败') + '</span>');
+          return;
+        }
+        const d = r.data;
+        $('#wpbk-push-note').html('连上了：<b>' + (d.name || d.site) + '</b> · 插件 v' + d.version
+          + ' · WP ' + d.wp + ' · 已发布内容 ' + d.published + ' 篇 · 可用空间 ' + d.free_human
+          + (d.restore ? ' · <span class="wpbk-err">对方已开自动恢复</span>' : ' · 对方需手动恢复'));
+      })
+      .fail(function () { $('#wpbk-push-note').html('<span class="wpbk-err">请求失败，检查网络或被主机拦截</span>'); })
+      .always(function () { $btn.prop('disabled', false).text('测试连接'); });
+  });
+
+  function pushPaint(d) {
+    $('#wpbk-push-bar').css('width', (d.percent || 0) + '%');
+    let msg = (d.phase === 'done' ? '✅ 推送完成：' : '')
+      + d.sent_human + ' / ' + d.size_human + '（' + (d.percent || 0) + '%，第 ' + d.seq + '/' + d.blocks + ' 块）'
+      + ' · ' + d.speed;
+    if (d.phase === 'done') msg += ' · 目标站已有 ' + d.remote_file + (d.restored ? '（已自动恢复）' : '（去对方站手动点恢复）');
+    if (d.phase === 'error') msg = '推送中断：' + d.error;
+    $('#wpbk-push-text').text(msg);
+    if (d.log && d.log.length) $('#wpbk-push-log').text(d.log.join('\n'));
+  }
+
+  function pushStep() {
+    if (!pushBusy) return;
+    post('wpbk_push_step', { budget: 8 }).done(function (r) {
+      if (!r.success) {
+        pushBusy = false;
+        $('#wpbk-push-text').html('<span class="wpbk-err">' + ((r.data && r.data.message) || '推送失败') + '</span>');
+        return;
+      }
+      pushPaint(r.data);
+      if (r.data.phase === 'done' || r.data.phase === 'error') { pushBusy = false; return; }
+      setTimeout(pushStep, 200);
+    }).fail(function () {
+      // 单个请求超时/断线不算失败：下一轮从当前块继续
+      if (pushBusy) setTimeout(pushStep, 1500);
+    });
+  }
+
+  $(document).on('click', '#wpbk-push-start', function () {
+    const pair = $('#wpbk-push-pair').val();
+    const file = $('#wpbk-push-file').val();
+    if (!pair) { $('#wpbk-push-note').html('<span class="wpbk-err">先填目标站配对串</span>'); return; }
+    if (!file) { $('#wpbk-push-note').html('<span class="wpbk-err">先选要推送的包</span>'); return; }
+    const $btn = $(this).prop('disabled', true).text('推送中…');
+    post('wpbk_push_start', { pair: pair, file: file })
+      .done(function (r) {
+        if (!r.success) {
+          $('#wpbk-push-note').html('<span class="wpbk-err">' + ((r.data && r.data.message) || '启动失败') + '</span>');
+          $btn.prop('disabled', false).text('开始推送');
+          return;
+        }
+        pushPaint(r.data);
+        pushBusy = true;
+        setTimeout(pushStep, 100);
+      })
+      .fail(function () {
+        $('#wpbk-push-note').html('<span class="wpbk-err">启动请求失败</span>');
+        $btn.prop('disabled', false).text('开始推送');
+      });
+  });
+
+  $(document).on('click', '#wpbk-push-abort', function () {
+    pushBusy = false;
+    post('wpbk_push_abort', {}).done(function () {
+      $('#wpbk-push-text').text('已中止，目标站的半截分块已清理。');
+      $('#wpbk-push-start').prop('disabled', false).text('开始推送');
+    });
+  });
+
+  // 面板一打开就把推送进度接管过来（上次没推完的，能接着看）
+  post('wpbk_push_status').done(function (r) {
+    if (r.success && r.data && r.data.phase && r.data.phase !== 'idle') {
+      pushPaint(r.data);
+      if (r.data.phase !== 'done' && r.data.phase !== 'error') {
+        pushBusy = true;
+        $('#wpbk-push-start').prop('disabled', true).text('推送中…');
+        setTimeout(pushStep, 300);
+      }
+    }
   });
 })(jQuery);
