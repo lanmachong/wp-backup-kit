@@ -89,8 +89,13 @@ class WPBK_Util
      */
     public static function space()
     {
+        $dir = self::ensure_backup_dir();
+        $free = @disk_free_space(WP_CONTENT_DIR);
+        $total = @disk_total_space(WP_CONTENT_DIR);
         return [
-            'backups' => self::dir_size(self::ensure_backup_dir()),
+            'backups' => self::dir_size($dir),
+            'free' => $free === false ? 0 : (int) $free,
+            'total' => $total === false ? 0 : (int) $total,
         ];
     }
 

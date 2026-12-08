@@ -1011,6 +1011,10 @@ class WPBK_Restore
             'tables_dropped' => (int) ($s['tables_dropped'] ?? 0),
             'users_restored' => (int) ($s['users_restored'] ?? 0),
             'reauth_user' => (int) ($s['reauth_user'] ?? 0),
+            // 换址次数 / 作者映射数：面板直接显示，也算「恢复到底做了什么」的凭证
+            'url_rewrites' => (int) ($s['url_repl'] ?? 0),
+            'authors' => (int) ($s['authors_mapped'] ?? 0),
+            'seconds' => max(0, time() - (int) ($s['started'] ?? time())),
             'errs' => array_slice($s['errs'], 0, 8),
             'db_errs' => array_slice($s['db_errs'], 0, 8),
             'note' => (string) ($s['note'] ?? ''),

@@ -19,6 +19,12 @@ class WPBK_Dumper
     private $columns = [];
     private $needles = [];
     private $host_re = null;
+    /** 克隆档的 WebP 改名表：uploads 相对路径 => 新相对路径（转码失败的项不在表内，引用保持原样） */
+    private $ext_map = [];
+    /** 回滚快照要连用户表一起存（还原账号状态），备份包则永远不含用户表 */
+    private static $keep_users = false;
+    /** 快照不做 URL 占位符（回滚必须原样还原） */
+    private $encode = true;
 
     /** 精简/克隆模式整表丢弃的：纯索引、缓存、队列（都能重扫重建） */
     /** 注意：trrocket_translations 是真翻译内容，wc_webhooks 是配置，两者都不能丢 */
@@ -49,13 +55,16 @@ class WPBK_Dumper
         'uninstall_plugins',
     ];
 
-    public function __construct($profile, $state_path, $out_path)
+    public function __construct($profile, $state_path, $out_path, array $ext_map = [], $with_users = false, $encode = true)
     {
         global $wpdb;
         $this->wpdb = $wpdb;
         $this->profile = $profile;
         $this->state_path = $state_path;
         $this->out_path = $out_path;
+        $this->ext_map = $ext_map;
+        self::$keep_users = (bool) $with_users;
+        $this->encode = (bool) $encode;
         // 站点地址 → 占位符（三种档都做）
         $this->needles = WPBK_Url::needles();
         $this->host_re = WPBK_Url::host_regex();
@@ -67,7 +76,7 @@ class WPBK_Dumper
         // 用户表任何档都不打包：包里不该出现账号、密码哈希、会话令牌。
         // 恢复端也不导入用户表 → 恢复完还是本站原来的管理员，不用重新登录。
         if (in_array($short, ['users', 'usermeta'], true)) {
-            return false;
+            return self::$keep_users;
         }
         if ($profile === 'full') {
             return true;
@@ -222,8 +231,12 @@ class WPBK_Dumper
                 // 且子目录安装（site.com/wp）会保留成 __WPBK_HOME__/wp。
                 $vals = [];
                 foreach ($r as $v) {
-                    if (is_string($v) && $v !== '') {
+                    if (is_string($v) && $v !== '' && $this->encode) {
                         $v = WPBK_Url::encode($v, $this->needles, $this->host_re);
+                        // 克隆档：图片转成 WebP 后，库里的引用必须同步改名，否则恢复后整站破图
+                        if ($this->ext_map) {
+                            $v = WPBK_WebP::rewrite($v, $this->ext_map);
+                        }
                     }
                     $vals[] = $this->val($v);
                 }

@@ -376,8 +376,10 @@ class WPBK_Harvester
         }
 
         foreach ($groups as $base => $g) {
+            // 1.0.1 规则：页面引用到的尺寸**全部保留**（含 srcset 里的响应式尺寸）。
+            // 这些图随后统一转 WebP 82，体积靠压缩降下来；只留一张会让 srcset 里其它尺寸 404。
             $cand = array_values(array_unique(array_merge($g['refs'], $this->siblings($base))));
-            $picked = !empty($g['prim']) ? $g['prim'] : [$this->pick_smallest($g['refs'])];
+            $picked = array_values(array_unique($g['refs']));
             foreach ($picked as $rel) {
                 if ($rel === null) {
                     continue;

@@ -12,9 +12,7 @@ class WPBK_Admin
     {
         add_action('admin_menu', [__CLASS__, 'menu']);
         add_action('admin_enqueue_scripts', [__CLASS__, 'assets']);
-        foreach (['wpbk_scan', 'wpbk_measure_start', 'wpbk_measure_step', 'wpbk_harvest_clear', 'wpbk_start', 'wpbk_step', 'wpbk_status', 'wpbk_abort', 'wpbk_prune', 'wpbk_verify', 'wpbk_restore_start', 'wpbk_restore_step', 'wpbk_restore_status', 'wpbk_restore_abort', 'wpbk_rollback', 'wpbk_rollback_drop', 'wpbk_up_init', 'wpbk_up_chunk', 'wpbk_up_done', 'wpbk_peer_info', 'wpbk_peer_secret', 'wpbk_peer_restore', 'wpbk_peer_test', 'wpbk_push_start', 'wpbk_push_step', 'wpbk_push_status', 'wpbk_push_abort', 'wpbk_selftest'] as $a) {
-            add_action('wp_ajax_' . $a, [__CLASS__, 'ajax_' . str_replace('wpbk_', '', $a)]);
-        }
+        // 1.0.1 起所有 ajax 统一由 WPBK_API 注册（见 CONTRACT.md），这里只留 admin-post 通道
         add_action('admin_post_wpbk_download', [__CLASS__, 'download']);
         add_action('admin_post_wpbk_delete', [__CLASS__, 'delete_file']);
         add_action('admin_post_wpbk_upload', [__CLASS__, 'upload']);
@@ -75,331 +73,47 @@ class WPBK_Admin
         if (!current_user_can(self::CAP)) {
             wp_die('权限不足');
         }
-        // 打开面板先自愈：卡住的恢复收尾自动补跑、站点地址被冲回旧值自动纠偏
-        self::$heal_notes = WPBK_Restore::heal();
-        $job = WPBK_Job::get();
-        $history = get_option('wpbk_history', []);
+        // 打开面板先清理「卡住的恢复任务」这类僵尸状态（只读状态机，不动文件）
+        $heal = WPBK_Restore::heal();
         $space = WPBK_Util::space();
-        $profiles = WPBK_Scanner::profiles();
-        ?>
-        <div class="wrap wpbk-wrap">
-            <h1><img src="<?php echo esc_url(WPBK_URL . 'assets/icon.svg'); ?>" alt="" style="width:36px;height:36px;vertical-align:-9px;border-radius:8px"> WP 备份工具箱 <span class="wpbk-ver">v<?php echo esc_html(WPBK_VERSION); ?></span>
-                <button class="button button-small" id="wpbk-check-update">检查更新</button>
-                <span id="wpbk-update-note" class="wpbk-hint"></span>
-            </h1>
-            <p class="wpbk-sub">三种模式共用一套引擎：<b>完整备份</b>保母版，<b>精简备份</b>去可重建物，<b>克隆包</b>只留前端真正用到的图。</p>
 
-            <h2 class="nav-tab-wrapper wpbk-tabs">
-                <a href="#wpbk-backup" class="nav-tab nav-tab-active" data-pane="backup">备份</a>
-                <a href="#wpbk-restore" class="nav-tab" data-pane="restore">恢复</a>
-                <a href="#wpbk-peer" class="nav-tab" data-pane="peer">线上克隆</a>
-            </h2>
+        $packages = [];
+        foreach ((array) glob(WPBK_BACKUP_DIR . '/*.zip') as $p) {
+            $name = basename($p);
+            if (!preg_match('/^wpbk-(full|slim|clone)-/', $name)) {
+                continue;
+            }
+            $profile = preg_match('/^wpbk-([a-z]+)-/', $name, $m) ? $m[1] : '';
+            $packages[] = [
+                'file' => $name,
+                'profile' => $profile,
+                'size' => (int) @filesize($p),
+                'created' => (int) @filemtime($p),
+                'valid' => true,
+            ];
+        }
+        usort($packages, function ($a, $b) {
+            return $b['created'] - $a['created'];
+        });
 
-            <div id="wpbk-tab-backup" class="wpbk-pane">
-            <div class="wpbk-grid wpbk-grid-wide">
-                <div class="wpbk-card">
-                    <h2>1. 站点体检</h2>
-                    <p>先算清楚各类文件占多少，再决定砍哪。下面的目录表就是备份范围，勾选即生效。</p>
-                    <button class="button" id="wpbk-scan">开始扫描</button>
-                    <button class="button" id="wpbk-selftest">网址替换自检</button>
-                    <p class="wpbk-hint">自检用假域名跑一遍编码/解码：序列化、JSON 转义、INSERT 改写、子目录、邮箱不误伤。全绿才说明换域名不会把数据改坏。</p>
-                    <div id="wpbk-selftest-result" class="wpbk-result"></div>
-                    <div id="wpbk-scan-result" class="wpbk-result"></div>
-                </div>
-
-                <div class="wpbk-card">
-                    <h2>2. 选择模式</h2>
-                    <?php foreach ($profiles as $key => $p) : ?>
-                        <label class="wpbk-radio">
-                            <input type="radio" name="wpbk-profile" value="<?php echo esc_attr($key); ?>" <?php checked($key, 'slim'); ?>>
-                            <span><b><?php echo esc_html($p['label']); ?></b><em><?php echo esc_html($p['desc']); ?></em></span>
-                        </label>
-                    <?php endforeach; ?>
-                    <p class="wpbk-row">
-                        <label>母版大图
-                            <select id="wpbk-cap">
-                                <option value="0" selected>不额外保留（包最小）</option>
-                                <option value="1600">补 ≤1600px</option>
-                                <option value="1920">补 ≤1920px</option>
-                                <option value="2560">补 ≤2560px</option>
-                            </select>
-                        </label>
-                        <span class="wpbk-hint">仅克隆包生效：页面硬引用的那张永远带上；这里决定是否再为每个附件补一张可编辑的大图（补了包体会变大）</span>
-                    </p>
-                    <p class="wpbk-row">
-                        <label class="wpbk-check">
-                            <input type="checkbox" id="wpbk-trash">
-                            包含媒体回收站
-                        </label>
-                        <span class="wpbk-hint">Media Cleaner 等插件把「判定未使用」的图移到私有目录；默认不打（可能 2 GB 级），勾上才会进包</span>
-                    </p>
-                    <p class="wpbk-row">
-                        <label class="wpbk-check">
-                            <input type="checkbox" id="wpbk-backups">
-                            包含其他备份包
-                        </label>
-                        <span class="wpbk-hint">wpvivid / All-in-One / UpdraftPlus 等留下的旧备份；默认不打，备份里套备份只会让包体翻倍</span>
-                    </p>
-
-                    <p class="wpbk-hint">备份范围在「站点体检」的目录表里勾选：灰色是必需项（不打包就跑不起来），其余取消即不进包，表尾实时给出合计。</p>
-                    <p class="wpbk-row">
-                        <button class="button button-primary" id="wpbk-start">开始备份</button>
-                        <button class="button" id="wpbk-abort" disabled>中止</button>
-                        <span id="wpbk-start-est" class="wpbk-hint"></span>
-                    </p>
-                    <div class="wpbk-disk">
-                        <p class="wpbk-hint">备份包占用 <?php echo esc_html(WPBK_Util::bytes($space['backups'])); ?>（<?php echo esc_html(count(get_option('wpbk_history', []))); ?> 条历史记录）。本站可用空间请以主机面板为准。</p>
-                    </div>
-                </div>
-            </div>
-
-            <div class="wpbk-card" id="wpbk-progress-card" <?php echo $job ? '' : 'style="display:none"'; ?>>
-                <h2>3. 进度 <span id="wpbk-phase" class="wpbk-phase"><?php echo $job ? esc_html($job['phase']) : ''; ?></span></h2>
-                <div class="wpbk-bar"><div id="wpbk-bar-fill" style="width:<?php echo ($job && $job['phase'] === 'done') ? '100' : '0'; ?>%"></div></div>
-                <p id="wpbk-progress-text" class="wpbk-hint"><?php
-                    if (!$job) {
-                        echo '';
-                    } elseif ($job['phase'] === 'done') {
-                        echo esc_html('上一次备份已完成：' . basename((string) $job['archive']) . ' · ' . WPBK_Util::bytes((int) ($job['archive_bytes'] ?? 0))
-                            . '（数据来自历史记录，点「开始备份」开始新的任务）');
-                    } else {
-                        echo esc_html('上一次任务中断在 ' . $job['phase'] . ' 阶段，点下面的「继续」可接着跑');
-                    }
-                ?></p>
-                <pre id="wpbk-log" class="wpbk-log"></pre>
-                <p class="wpbk-row" id="wpbk-resume-row" <?php echo ($job && $job['phase'] !== 'done') ? '' : 'style="display:none"'; ?>>
-                    <button class="button button-primary" id="wpbk-resume">继续未完成的任务</button>
-                    <button class="button" id="wpbk-abort2">放弃并清理</button>
-                </p>
-            </div>
-
-            <div class="wpbk-card">
-                <h2>4. 历史备份</h2>
-                <?php if (!$history) : ?>
-                    <p class="wpbk-hint">还没有备份。</p>
-                <?php else : ?>
-                    <table class="widefat striped">
-                        <thead><tr><th>文件</th><th>模式</th><th>体积</th><th title="以服务器时钟为准，可能与你的本地时间有时差">时间（服务器）</th><th>操作</th></tr></thead>
-                        <tbody>
-                        <?php foreach ($history as $h) :
-                            $exists = file_exists($h['path']);
-                            $dl = wp_nonce_url(admin_url('admin-post.php?action=wpbk_download&file=' . urlencode($h['file'])), 'wpbk_dl');
-                            $del = wp_nonce_url(admin_url('admin-post.php?action=wpbk_delete&file=' . urlencode($h['file'])), 'wpbk_dl');
-                            ?>
-                            <tr>
-                                <td><code><?php echo esc_html($h['file']); ?></code></td>
-                                <td><?php echo esc_html($profiles[$h['profile']]['label'] ?? $h['profile']); ?></td>
-                                <td><?php echo esc_html(WPBK_Util::bytes($h['size'])); ?></td>
-                                <td><?php echo esc_html(date_i18n('Y-m-d H:i', $h['time'])); ?></td>
-                                <td>
-                                    <?php if ($exists) : ?>
-                                        <a class="button button-small" href="<?php echo esc_url($dl); ?>">下载</a>
-                                        <button class="button button-small wpbk-verify" data-file="<?php echo esc_attr($h['file']); ?>">校验</button>
-                                        <button class="button button-small wpbk-restore-pick" data-file="<?php echo esc_attr($h['file']); ?>">恢复</button>
-                                        <a class="button button-small wpbk-danger" href="<?php echo esc_url($del); ?>" onclick="return confirm('确认删除这个备份包？')">删除</a>
-                                    <?php else : ?>
-                                        <span class="wpbk-hint">文件已被移动或删除</span>
-                                    <?php endif; ?>
-                                </td>
-                            </tr>
-                        <?php endforeach; ?>
-                        </tbody>
-                    </table>
-                <?php endif; ?>
-            </div>
-            </div><!-- /tab-backup -->
-
-            <div id="wpbk-tab-restore" class="wpbk-pane" style="display:none">
-            <?php if (!empty(self::$heal_notes)) : ?>
-                <div class="wpbk-notice wpbk-notice-ok">
-                    <?php foreach (self::$heal_notes as $n) : ?><p><?php echo esc_html($n); ?></p><?php endforeach; ?>
-                </div>
-            <?php endif; ?>
-            <div class="wpbk-wizard" id="wpbk-restore-card" data-step="1">
-                <ol class="wpbk-stepper">
-                    <li class="is-active" data-step-dot="1"><i>1</i><span>选择备份包</span></li>
-                    <li data-step-dot="2"><i>2</i><span>确认内容</span></li>
-                    <li data-step-dot="3"><i>3</i><span>恢复与结果</span></li>
-                </ol>
-
-                <section class="wpbk-step" data-step-pane="1">
-                    <h2>选择要恢复的备份包</h2>
-                    <p class="wpbk-hint">本站的包、别的站的包都可以。恢复后站点地址会自动对回本站，不会跳回原来那个站。</p>
-                    <div class="wpbk-field">
-                        <label for="wpbk-restore-file">站上已有的备份</label>
-                        <select id="wpbk-restore-file">
-                            <option value="">— 选择要恢复的包 —</option>
-                            <?php foreach ($history as $h) : ?>
-                                <?php if (file_exists($h['path'])) : ?>
-                                    <option value="<?php echo esc_attr($h['file']); ?>" data-size="<?php echo esc_attr(WPBK_Util::bytes($h['size'])); ?>">
-                                        <?php echo esc_html($h['file'] . ' · ' . WPBK_Util::bytes($h['size']) . ' · ' . date_i18n('m-d H:i', $h['time'])); ?>
-                                    </option>
-                                <?php endif; ?>
-                            <?php endforeach; ?>
-                        </select>
-                    </div>
-                    <div class="wpbk-or"><span>或者上传一个包</span></div>
-                    <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" enctype="multipart/form-data" id="wpbk-upload-form">
-                        <input type="hidden" name="action" value="wpbk_upload">
-                        <input type="hidden" name="file" value="<?php echo esc_attr(basename((string) ($_GET['wpbk_file'] ?? ''))); ?>">
-                        <?php wp_nonce_field('wpbk_upload'); ?>
-                        <label for="wpbk-upload" class="wpbk-field-label">选择 zip 文件</label>
-                        <input type="file" id="wpbk-upload" name="zip" accept=".zip">
-                        <button class="button" type="submit" id="wpbk-upload-go">上传</button>
-                        <span class="wpbk-hint">上传完成后会出现在上面的列表里</span>
-                    </form>
-                    <div id="wpbk-up-progress" style="display:none">
-                        <div class="wpbk-bar"><div id="wpbk-up-fill" style="width:0%"></div></div>
-                        <p id="wpbk-up-text" class="wpbk-hint"></p>
-                    </div>
-                    <p class="wpbk-row">
-                        <button class="button button-primary button-hero" id="wpbk-step-next">下一步：确认内容 →</button>
-                    </p>
-                </section>
-
-                <section class="wpbk-step" data-step-pane="2" style="display:none">
-                    <h2>确认要恢复的内容</h2>
-                    <ul class="wpbk-summary">
-                        <li><b>备份包</b><span id="wpbk-sum-file">—</span></li>
-                        <li><b>恢复什么</b><span id="wpbk-sum-what">文件和数据库</span></li>
-                        <li><b>账号</b><span id="wpbk-sum-user">保留本站账号密码，恢复完成后自动登录，不用重新输密码</span></li>
-                        <li><b>安全网</b><span id="wpbk-sum-snap">恢复前自动快照，效果不满意可一键回到恢复前</span></li>
-                        <li><b>站点地址</b><span>自动对齐到当前站点，不会跳回原站</span></li>
-                    </ul>
-                    <details class="wpbk-adv">
-                        <summary>高级选项（默认配置最稳，一般不用动）</summary>
-                        <p class="wpbk-row wpbk-ropts">
-                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-files" checked> 恢复文件</label>
-                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-db" checked> 恢复数据库</label>
-                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-config"> 恢复 wp-config.php（它存的是本站数据库账号，换站恢复勾了会连不上库）</label>
-                        </p>
-                        <p class="wpbk-row wpbk-ropts">
-                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-snap" checked> 恢复前自动快照（效果不行可一键回滚，多花一次备份的时间）</label>
-                        </p>
-                        <p class="wpbk-row wpbk-ropts">
-                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-replace-admin"> 用包里的账号密码替换本站账号（恢复后自动以包内管理员身份登录）</label>
-                        </p>
-                        <p class="wpbk-row wpbk-ropts">
-                            <label class="wpbk-check"><input type="checkbox" id="wpbk-r-reset"> 重置式恢复（先删掉包里没有的旧文件与旧表再导入，最接近全新效果；不可轻率使用）</label>
-                        </p>
-                    </details>
-                    <p class="wpbk-row">
-                        <button class="button" id="wpbk-step-back">← 返回上一步</button>
-                        <button class="button button-primary button-hero" id="wpbk-restore-go">开始恢复</button>
-                        <span id="wpbk-restore-est" class="wpbk-hint"></span>
-                    </p>
-                </section>
-
-                <section class="wpbk-step" data-step-pane="3" style="display:none">
-                    <h2 id="wpbk-r-title">恢复进行中</h2>
-                    <div id="wpbk-restore-progress">
-                        <div class="wpbk-bar"><div id="wpbk-r-bar" style="width:0%"></div></div>
-                        <p id="wpbk-r-text" class="wpbk-hint"></p>
-                    </div>
-                    <div id="wpbk-r-done" class="wpbk-done-card" style="display:none">
-                        <p id="wpbk-r-done-text"></p>
-                        <p id="wpbk-snap-info" class="wpbk-hint"></p>
-                        <p class="wpbk-row">
-                            <a class="button" id="wpbk-r-view" href="<?php echo esc_url(home_url('/')); ?>" target="_blank" rel="noopener">查看前台</a>
-                            <button class="button button-primary" id="wpbk-rollback" disabled>回到恢复前的状态</button>
-                            <button class="button" id="wpbk-snap-drop" disabled>删除快照记录</button>
-                        </p>
-                        <div id="wpbk-rollback-progress" style="display:none">
-                            <div class="wpbk-bar"><div id="wpbk-rb-bar" style="width:0%"></div></div>
-                            <p id="wpbk-rb-text" class="wpbk-hint"></p>
-                        </div>
-                    </div>
-                    <p class="wpbk-row">
-                        <button class="button" id="wpbk-restore-abort" disabled>中止恢复</button>
-                        <button class="button" id="wpbk-step-restart" style="display:none">重新选择备份包</button>
-                    </p>
-                    <details class="wpbk-adv"><summary>运行日志</summary><pre id="wpbk-r-log" class="wpbk-log"></pre></details>
-                </section>
-            </div>
-
-            <div class="wpbk-card">
-                <h2>恢复后工具</h2>
-                <p>克隆包恢复后，必须修剪附件元数据，否则页面 srcset 会继续请求不存在的尺寸（404 但版面不塌）。</p>
-                <p class="wpbk-row">
-                    <button class="button" id="wpbk-prune">修剪附件元数据</button>
-                    <span class="wpbk-hint">只改 <code>_wp_attachment_metadata</code>，不动图片文件</span>
-                </p>
-                <div id="wpbk-prune-result" class="wpbk-result"></div>
-            </div>
-            </div><!-- /tab-restore -->
-
-            <div id="wpbk-tab-peer" class="wpbk-pane" style="display:none">
-            <div class="wpbk-notice wpbk-notice-info">
-                <p>两台站都装同一个插件就行：<b>不需要对方的 WordPress 账号密码</b>，只靠下面这串「配对密钥」连接。密钥只用于收包，随时可以换掉。</p>
-            </div>
-            <div class="wpbk-grid wpbk-grid-wide">
-                <div class="wpbk-card">
-                    <h2>1. 让别的站推过来（本机作为目标站）</h2>
-                    <p class="wpbk-hint">在旧站的同一个插件的「线上克隆 → 推送到这里」里，粘贴下面这串配对串，整站就会直接传过来。本机现有的内容不会被替换，除非你打开下面的自动恢复。</p>
-                    <div class="wpbk-field">
-                        <label for="wpbk-pair">配对串（地址 + 密钥）</label>
-                        <div class="wpbk-inline">
-                            <input type="text" id="wpbk-pair" class="code" readonly onclick="this.select()" value="<?php echo esc_attr(WPBK_Peer::pair_string()); ?>">
-                            <button class="button" id="wpbk-pair-copy">复制</button>
-                            <button class="button" id="wpbk-pair-reset" title="换掉后旧的配对串立刻失效">换一个密钥</button>
-                        </div>
-                    </div>
-                    <p class="wpbk-row">
-                        <label class="wpbk-check">
-                            <input type="checkbox" id="wpbk-peer-restore" <?php echo !empty(WPBK_Peer::conf()['restore']) ? 'checked' : ''; ?>>
-                            收到包后自动恢复
-                        </label>
-                        <span class="wpbk-hint">默认关闭：包先落到「历史备份」，等你在「恢复」页自己点。打开则对方推完就立即导入（会覆盖本机内容与数据库）。</span>
-                    </p>
-                    <p class="wpbk-hint" id="wpbk-peer-meta">本机可用空间 <?php echo esc_html(WPBK_Util::bytes((int) @disk_free_space(WPBK_Util::ensure_backup_dir()))); ?>，单包上限 <?php echo esc_html(WPBK_Util::bytes((int) WPBK_Peer::conf()['max_bytes'])); ?>。</p>
-                    <h3>正在接收 / 最近接收</h3>
-                    <table class="widefat striped" id="wpbk-recv-table">
-                        <thead><tr><th>包名</th><th>来源</th><th>进度</th><th>体积</th><th>开始时间</th></tr></thead>
-                        <tbody></tbody>
-                    </table>
-                    <p class="wpbk-hint">对方推完才把包「收下」；中途断网不会留下半个包，最多留一部分分块，可以重推续上。</p>
-                </div>
-
-                <div class="wpbk-card">
-                    <h2>2. 把本机推到别的站（本机作为源站）</h2>
-                    <p class="wpbk-hint">先在目标站打开「线上克隆」页，复制它的配对串贴到这里。推送只传当前选中的备份包，不改变两台站的其它东西。</p>
-                    <div class="wpbk-field">
-                        <label for="wpbk-push-pair">目标站配对串</label>
-                        <div class="wpbk-inline">
-                            <input type="text" id="wpbk-push-pair" class="code" placeholder="https://新站.example.com||64 位十六进制密钥">
-                            <button class="button" id="wpbk-push-test">测试连接</button>
-                        </div>
-                    </div>
-                    <div class="wpbk-field">
-                        <label for="wpbk-push-file">要推送的包</label>
-                        <select id="wpbk-push-file">
-                            <option value="">— 选择备份包 —</option>
-                            <?php foreach ($history as $h) : ?>
-                                <?php if (file_exists($h['path'])) : ?>
-                                    <option value="<?php echo esc_attr($h['file']); ?>">
-                                        <?php echo esc_html($h['file'] . ' · ' . WPBK_Util::bytes($h['size']) . ' · ' . date_i18n('m-d H:i', $h['time'])); ?>
-                                    </option>
-                                <?php endif; ?>
-                            <?php endforeach; ?>
-                        </select>
-                    </div>
-                    <p class="wpbk-row">
-                        <button class="button button-primary" id="wpbk-push-start">开始推送</button>
-                        <button class="button" id="wpbk-push-abort">中止并清理</button>
-                        <span class="wpbk-hint" id="wpbk-push-note"></span>
-                    </p>
-                    <div class="wpbk-bar"><div class="wpbk-bar-fill" id="wpbk-push-bar" style="width:0"></div></div>
-                    <p class="wpbk-hint" id="wpbk-push-text">还没开始。</p>
-                    <pre id="wpbk-push-log" class="wpbk-log"></pre>
-                    <p class="wpbk-hint">断点续传：中途失败或关掉页面，重新点「开始推送」会从那块继续，不用从头传。</p>
-                </div>
-            </div>
-            </div><!-- /tab-peer -->
-        </div>
-        <?php
+        $ctx = [
+            'version' => WPBK_VERSION,
+            'profiles' => WPBK_Scanner::profiles(),
+            'job' => WPBK_Job::get(),
+            'packages' => $packages,
+            'space' => $space,
+            'heal_notes' => (array) $heal,
+            'pkg_nonce' => wp_create_nonce('wpbk_ajax'),
+            'gate' => WPBK_Gate::snapshot_info(),
+            'words' => ['purge' => WPBK_Gate::word('purge'), 'rollback' => WPBK_Gate::word('rollback')],
+        ];
+        $view = WPBK_DIR . 'views/panel.php';
+        if (is_file($view)) {
+            include $view;
+        } else {
+            echo '<div class="wrap"><h1>WP 备份工具箱</h1><p>面板视图缺失：views/panel.php</p></div>';
+        }
     }
-
-    // ---------- AJAX ----------
 
     public static function ajax_scan()
     {

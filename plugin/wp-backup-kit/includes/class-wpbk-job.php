@@ -75,6 +75,11 @@ class WPBK_Job
             'tmp_state' => $tmp . '.dbstate.json',
             'list_file' => $tmp . '.files.jsonl',
             'list_offset' => 0,
+            // 克隆档：WebP 转码的断点、改名表、转码产物目录
+            'webp_offset' => 0,
+            'webp_map' => $tmp . '.webpmap.jsonl',
+            'webp_dir' => $tmp . '.webp',
+            'webp_total' => null,
             'files_total' => 0,
             'files_done' => 0,
             'est_bytes' => 0,
@@ -85,7 +90,7 @@ class WPBK_Job
             'error' => '',
         ];
         if ($profile === 'clone') {
-            (new WPBK_Harvester($cap))->reset();
+            (new WPBK_Harvester(0))->reset();
         }
         self::save($job);
         WPBK_Util::log('任务创建 ' . $id . ' 模式=' . $profile);
@@ -106,7 +111,8 @@ class WPBK_Job
         try {
             switch ($job['phase']) {
                 case 'harvest':
-                    $h = new WPBK_Harvester($job['cap']);
+                    // 克隆档不补母版大图（SPEC 1.3：只留压缩图，不留原图）
+                    $h = new WPBK_Harvester(0);
                     $r = $h->harvest(6, max(3, $budget / 2));
                     if (!empty($r['error'])) {
                         $job['error'] = $r['error'];
@@ -125,7 +131,7 @@ class WPBK_Job
                             ];
                             WPBK_Util::log('采集只拿到 ' . (int) $r['refs'] . ' 个引用，改用「保留全部媒体」兜底');
                         } else {
-                            $built = $h->build_keep_set((int) $job['cap']);
+                            $built = $h->build_keep_set(0);
                         }
                         $job['keep'] = $built['keep'];
                         $job['stats']['harvest'] = ['pages' => $r['pages'], 'refs' => $r['refs']] + $built['stats'];
@@ -146,13 +152,19 @@ class WPBK_Job
                     $job['files_total'] = $n;
                     $job['est_bytes'] = $est['bytes'];
                     $job['stats']['by_type'] = $est['by_type'];
-                    $job['phase'] = 'db';
+                    // 克隆档：清单出来后先转 WebP，再导库（库里要按改名表替换引用）
+                    $job['phase'] = ($job['profile'] === 'clone') ? 'webp' : 'db';
                     self::save($job);
                     WPBK_Util::log('清单生成：' . $n . ' 个文件 / ' . WPBK_Util::bytes($est['bytes']));
                     return self::status($job);
 
+                case 'webp':
+                    $job = self::process_webp($job, $budget);
+                    self::save($job);
+                    return self::status($job);
+
                 case 'db':
-                    $d = new WPBK_Dumper($job['profile'], $job['tmp_state'], $job['tmp_db']);
+                    $d = new WPBK_Dumper($job['profile'], $job['tmp_state'], $job['tmp_db'], self::load_pairs($job));
                     $r = $d->dump(min(10, $budget));
                     if ($r['done']) {
                         $job['stats']['db'] = ['tables' => $r['tables'], 'rows' => $r['rows'], 'bytes' => (int) @filesize($job['tmp_db'])];
@@ -188,11 +200,155 @@ class WPBK_Job
         }
     }
 
+    /** 读取 WebP 改名表：old_rel => ['n'=>新相对路径, 't'=>转码产物, 'b'=>字节] */
+    private static function load_map(array $job)
+    {
+        $out = [];
+        $file = isset($job['webp_map']) ? (string) $job['webp_map'] : '';
+        if ($file === '' || !is_file($file)) {
+            return $out;
+        }
+        $fh = @fopen($file, 'rb');
+        if (!$fh) {
+            return $out;
+        }
+        while (($line = fgets($fh)) !== false) {
+            $x = json_decode(trim($line), true);
+            if (is_array($x) && !empty($x['o']) && !empty($x['n'])) {
+                $out[$x['o']] = [
+                    'n' => (string) $x['n'],
+                    't' => (string) ($x['t'] ?? ''),
+                    'b' => (int) ($x['b'] ?? 0),
+                ];
+            }
+        }
+        fclose($fh);
+        return $out;
+    }
+
+    /** 只要 old => new 的简表（库里做引用改名用） */
+    private static function load_pairs(array $job)
+    {
+        $pairs = [];
+        foreach (self::load_map($job) as $old => $m) {
+            $pairs[$old] = $m['n'];
+        }
+        return $pairs;
+    }
+
+    /** 统计清单里有多少张会进 WebP 转码（用于进度分母，只跑一次） */
+    private static function count_convertible($list_file)
+    {
+        $fh = @fopen($list_file, 'rb');
+        if (!$fh) {
+            return 0;
+        }
+        $n = 0;
+        while (($line = fgets($fh)) !== false) {
+            $e = json_decode(trim($line), true);
+            if (is_array($e) && !empty($e['r'])
+                && strpos($e['r'], 'wp-content/uploads/') === 0
+                && WPBK_WebP::convertible($e['r'])) {
+                $n++;
+            }
+        }
+        fclose($fh);
+        return $n;
+    }
+
+    /**
+     * 克隆档 WebP 转码阶段。
+     * 只转 uploads 下的 JPEG / PNG / 静态 GIF；**转成功才登记改名表**，失败保持原文件原名，
+     * 引用侧只按表改名 → 永远不会出现「库里指向一个没进包的 .webp」。
+     */
+    private static function process_webp(array $job, $budget)
+    {
+        $st = isset($job['stats']['webp']) && is_array($job['stats']['webp'])
+            ? $job['stats']['webp']
+            : ['converted' => 0, 'failed' => 0, 'notes' => []];
+        if (!isset($st['notes'])) {
+            $st['notes'] = [];
+        }
+        if (!WPBK_WebP::supported()) {
+            $st['note'] = '主机不支持 WebP（Imagick 与 GD 都没有 webp 能力），全部保留原格式';
+            $job['stats']['webp'] = $st;
+            $job['phase'] = 'db';
+            WPBK_Util::log($st['note']);
+            return $job;
+        }
+        if ($job['webp_total'] === null) {
+            $job['webp_total'] = self::count_convertible($job['list_file']);
+            WPBK_Util::log('待转 WebP：' . $job['webp_total'] . ' 张');
+        }
+        $fh = @fopen($job['list_file'], 'rb');
+        if (!$fh) {
+            throw new RuntimeException('待打包清单丢失');
+        }
+        fseek($fh, (int) $job['webp_offset']);
+        wp_mkdir_p($job['webp_dir']);
+        $mapfh = @fopen($job['webp_map'], 'ab');
+        if (!$mapfh) {
+            fclose($fh);
+            throw new RuntimeException('无法写入 WebP 改名表');
+        }
+        $start = microtime(true);
+        $n = 0;
+        while (($line = fgets($fh)) !== false) {
+            $job['webp_offset'] = ftell($fh);
+            $e = json_decode(trim($line), true);
+            if (!is_array($e) || empty($e['r'])) {
+                continue;
+            }
+            $rel = (string) $e['r'];
+            if (strpos($rel, 'wp-content/uploads/') !== 0 || !WPBK_WebP::convertible($rel)) {
+                continue;
+            }
+            $abs = WPBK_Util::abs($rel);
+            if (!is_file($abs)) {
+                continue;
+            }
+            $new = WPBK_WebP::target_rel($rel);
+            $dst = $job['webp_dir'] . '/' . md5($new) . '.webp';
+            $r = WPBK_WebP::convert($abs, $dst);
+            if (!empty($r['ok'])) {
+                fwrite($mapfh, json_encode(
+                    ['o' => $rel, 'n' => $new, 't' => $dst, 'b' => (int) $r['bytes']],
+                    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+                ) . "\n");
+                $st['converted'] = (int) $st['converted'] + 1;
+            } else {
+                $st['failed'] = (int) $st['failed'] + 1;
+                if (count($st['notes']) < 8) {
+                    $st['notes'][] = $rel . '（' . $r['note'] . '）';
+                }
+            }
+            $n++;
+            if (microtime(true) - $start > $budget || $n >= 200) {
+                break;
+            }
+        }
+        $eof = feof($fh);
+        fclose($fh);
+        fclose($mapfh);
+        $job['stats']['webp'] = $st;
+        if ($eof) {
+            $job['phase'] = 'db';
+            WPBK_Util::log('WebP 转码完成：' . (int) $st['converted'] . ' 张转成 webp / '
+                . (int) $st['failed'] . ' 张保留原图');
+        }
+        return $job;
+    }
+
     private static function process_files(array $job, $budget)
     {
         $arch = (new WPBK_Archiver($job['archive']))->open();
         $needles = WPBK_Url::needles();
         $host_re = WPBK_Url::host_regex();
+        $map = self::load_map($job);
+        $pairs = [];
+        foreach ($map as $old => $m) {
+            $pairs[$old] = $m['n'];
+        }
         $fh = fopen($job['list_file'], 'rb');
         if (!$fh) {
             throw new RuntimeException('待打包清单丢失');
@@ -205,24 +361,34 @@ class WPBK_Job
             if (!is_array($e)) {
                 continue;
             }
-            $abs = WPBK_Util::abs($e['r']);
+            $rel = (string) $e['r'];
+            $mapped = isset($map[$rel]) ? $map[$rel] : null;
+            $abs = $mapped ? (string) $mapped['t'] : WPBK_Util::abs($rel);
             if (!is_file($abs)) {
-                WPBK_Util::log('跳过丢失文件：' . $e['r']);
-            } elseif (self::is_text_asset($e['r'])) {
+                WPBK_Util::log('跳过丢失文件：' . $rel);
+            } elseif ($mapped) {
+                // 已转成 WebP：用新文件名 + 转码产物进包，库里/样式里的引用由改名表同步
+                $arch->add_file($mapped['n'], $abs);
+                $job['done_bytes'] += $mapped['b'] > 0 ? $mapped['b'] : (int) @filesize($abs);
+            } elseif (self::is_text_asset($rel)) {
                 // 前端资源里的绝对地址也要换成占位符：uploads 里的 Elementor css、
                 // 主题生成的 json、svg 内的 xlink:href，漏一处就是一条指向源站的死链。
                 // 只替换数据类文本；.php 一律不动（主题模板里的输出不会被恢复端替换回来）。
                 $raw = @file_get_contents($abs);
                 $enc = $raw === false ? false : WPBK_Url::encode($raw, $needles, $host_re);
+                if ($enc !== false && $pairs) {
+                    // 克隆档图片已改名成 .webp，样式里 url(...jpg) 不改就是 404
+                    $enc = WPBK_WebP::rewrite($enc, $pairs);
+                }
                 if ($enc === false || $enc === $raw) {
-                    $arch->add_file($e['r'], $abs);
+                    $arch->add_file($rel, $abs);
                 } else {
-                    $arch->add_string($e['r'], $enc, (int) filesize($abs));
+                    $arch->add_string($rel, $enc, (int) filesize($abs));
                     $job['url_files'] = (int) ($job['url_files'] ?? 0) + 1;
                 }
                 $job['done_bytes'] += (int) $e['s'];
             } else {
-                $arch->add_file($e['r'], $abs);
+                $arch->add_file($rel, $abs);
                 $job['done_bytes'] += (int) $e['s'];
             }
             $job['files_done']++;
@@ -303,6 +469,7 @@ class WPBK_Job
             'counts' => ['files' => count($files), 'bytes' => $job['done_bytes']],
             'files' => $files,
             'harvest' => $job['stats']['harvest'] ?? null,
+            'webp' => $job['stats']['webp'] ?? null,
             'verify' => $verify,
             'scope' => [
                 'include_trash' => !empty($job['trash']),
@@ -317,6 +484,17 @@ class WPBK_Job
         @unlink($job['tmp_db']);
         @unlink($job['tmp_state']);
         @unlink($job['list_file']);
+        if (!empty($job['webp_map'])) {
+            @unlink($job['webp_map']);
+        }
+        if (!empty($job['webp_dir']) && is_dir($job['webp_dir'])) {
+            foreach ((array) glob($job['webp_dir'] . '/*') as $f) {
+                if (is_file($f)) {
+                    @unlink($f);
+                }
+            }
+            @rmdir($job['webp_dir']);
+        }
 
         $hist = get_option('wpbk_history', []);
         array_unshift($hist, [
@@ -363,8 +541,11 @@ class WPBK_Job
             return null;
         }
         $missing = [];
+        // 克隆档：图已转成 .webp 并按新名进包，校验要按改名后的路径查，否则全是假缺失
+        $pairs = self::load_pairs($job);
         foreach ($keep as $rel => $_) {
-            if (!isset($have[$rel])) {
+            $check = isset($pairs[$rel]) ? $pairs[$rel] : $rel;
+            if (!isset($have[$check])) {
                 $missing[] = $rel;
             }
         }
@@ -385,17 +566,23 @@ class WPBK_Job
         $n = [];
         if ($job['profile'] === 'clone') {
             $n[] = '克隆包代码齐全（核心/插件/主题），可直接还原成能跑的站。';
-            $n[] = '每个附件只带「页面一定会请求的那一张」（src / 内联 style / uploads 内 CSS 的 url() 这类硬引用）；srcset 里的其它响应式尺寸不重复进包——浏览器缺项时会回退到这张，包体不会翻倍。';
+            $wp = isset($job['stats']['webp']) && is_array($job['stats']['webp']) ? $job['stats']['webp'] : [];
+            if (!empty($wp['note'])) {
+                $n[] = (string) $wp['note'] . '——图片保持原格式，包体会比预期大，但不影响使用。';
+            } elseif (isset($wp['converted'])) {
+                $n[] = '图片统一转成 WebP（质量 82）：成功 ' . (int) $wp['converted'] . ' 张';
+                if (!empty($wp['failed'])) {
+                    $n[] = '有 ' . (int) $wp['failed'] . ' 张保持原格式（转码后更大 / 动图 / 无法识别），'
+                        . '库里的引用已同步保持原名，不会出现 404。';
+                }
+                $n[] = '包里不含原图：恢复后站点上的图就是压缩过的 WebP。需要保留高清原图请另打一份完整备份。';
+            }
             if (!empty($job['stats']['harvest']['fallback'])) {
                 $n[] = '注意：这次页面引用采集只拿到 ' . (int) ($job['stats']['harvest']['refs'] ?? 0)
                     . ' 个地址（站点没内容、前台 301 或自请求互锁），已自动改为「保留 uploads 下全部媒体」，避免恢复后整站图片 404。';
             }
+            $n[] = '每个附件只带「页面一定会请求的那一张」（src / 内联 style / uploads 内 CSS 的 url() 这类硬引用）；srcset 里的其它响应式尺寸不重复进包——浏览器缺项时会回退到这张，包体不会翻倍。';
             $n[] = 'uploads 下的 css/js/字体/json/svg 等运行时资源一律带上（Elementor 的 post-<id>.css 就在 uploads/elementor/css），否则页面会掉样式。';
-            if (!empty($job['cap'])) {
-                $n[] = '另按你的选择为每个附件补了一张 ≤' . (int) $job['cap'] . 'px 的母版大图，便于恢复后在编辑器里换尺寸。';
-            } else {
-                $n[] = '未补母版原图：包最小；若恢复后还要改图/放大，请勾「母版大图」重打一次。';
-            }
         }
         if ($job['profile'] === 'slim') {
             $n[] = '插件/主题/核心都在包内，站点可直接还原运行。';
@@ -440,9 +627,13 @@ class WPBK_Job
         } elseif ($job['phase'] === 'harvest') {
             $pct = 5;
         } elseif ($job['phase'] === 'list') {
-            $pct = 10;
+            $pct = 8;
+        } elseif ($job['phase'] === 'webp') {
+            $tot = (int) ($job['webp_total'] ?? 0);
+            $done = (int) ($job['stats']['webp']['converted'] ?? 0) + (int) ($job['stats']['webp']['failed'] ?? 0);
+            $pct = $tot > 0 ? min(16, 9 + (int) floor($done / $tot * 7)) : 9;
         } elseif ($job['phase'] === 'db') {
-            $pct = 15;
+            $pct = 18;
         } elseif ($job['phase'] === 'finalize') {
             $pct = 99;
         } elseif ($job['phase'] === 'error') {
@@ -453,6 +644,10 @@ class WPBK_Job
             'progress' => $pct,
             'files_total' => (int) $job['files_total'],
             'files_done' => (int) $job['files_done'],
+            'files' => (int) $job['files_total'],
+            'entries' => (int) $job['files_total'],
+            'size' => (int) ($job['archive_bytes'] ?? 0),
+            'seconds' => max(0, time() - (int) $job['created']),
             'bytes' => (int) ($job['archive_bytes'] ?? $job['done_bytes']),
             'est_bytes' => (int) $job['est_bytes'],
             'error' => (string) $job['error'],
@@ -460,6 +655,10 @@ class WPBK_Job
             'archive' => basename((string) $job['archive']),
             'profile' => $job['profile'],
             'snapshot' => !empty($job['snapshot']),
+            'webp_total' => (int) ($job['webp_total'] ?? 0),
+            'webp_done' => (int) ($job['stats']['webp']['converted'] ?? 0) + (int) ($job['stats']['webp']['failed'] ?? 0),
+            'webp_converted' => (int) ($job['stats']['webp']['converted'] ?? 0),
+            'webp_failed' => (int) ($job['stats']['webp']['failed'] ?? 0),
             'log' => WPBK_Util::tail_log(12),
         ];
     }
@@ -477,6 +676,17 @@ class WPBK_Job
         @unlink($job['tmp_db']);
         @unlink($job['tmp_state']);
         @unlink($job['list_file']);
+        if (!empty($job['webp_map'])) {
+            @unlink($job['webp_map']);
+        }
+        if (!empty($job['webp_dir']) && is_dir($job['webp_dir'])) {
+            foreach ((array) glob($job['webp_dir'] . '/*') as $f) {
+                if (is_file($f)) {
+                    @unlink($f);
+                }
+            }
+            @rmdir($job['webp_dir']);
+        }
         self::clear();
         WPBK_Util::log('任务已中止');
     }
