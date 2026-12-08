@@ -91,7 +91,7 @@ class WPBK_Gate
     public static function snapshot_info()
     {
         $m = self::meta();
-        if (!$m || !self::has_snapshot()) {
+        if (!$m || !self::has_snapshot() || self::consumed($m)) {
             return ['exists' => false];
         }
         return [
@@ -152,10 +152,19 @@ class WPBK_Gate
             return new WP_Error('busy', $busy);
         }
         $dir = self::dir();
-        wp_mkdir_p($dir);
 
-        // 只保留一份快照：新任务一律清掉旧的
+        // 快照里已经躺着原始文件（上次清空挪进去的）→ 这时它全站唯一一份，
+        // 再清一次就等于把原件删了。必须先回滚（或手动删除快照）才允许重新清空。
+        $old = self::meta();
+        if ($old && !empty($old['dirs']) && !self::consumed($old)) {
+            return new WP_Error('snap_holds', '快照里还存着清空前的原始文件（全站唯一一份），'
+                . '再清空会把它删掉。请先「回滚」把文件放回去，或手动删除 '
+                . self::SNAP . ' 目录后再清空。');
+        }
+
+        // 只保留一份快照：先清掉旧的（目录不存在也无所谓），再建新目录
         self::wipe_snapshot();
+        wp_mkdir_p($dir);
 
         $s = [
             'op' => 'purge',
@@ -198,21 +207,34 @@ class WPBK_Gate
                 case 'snapshot_files':
                     $plan = self::plan_renames();
                     $moved = [];
+                    $fatal = 0;
                     foreach ($plan as $p) {
                         list($from, $to) = $p;
+                        if (!file_exists($from)) {
+                            continue;
+                        }
                         wp_mkdir_p(dirname($to));
                         if (is_dir($to)) {
                             // 目标已存在（上次残留）：不覆盖，跳过并记账
                             $s['errors'][] = '快照目标已存在，跳过：' . $to;
+                            $fatal++;
                             continue;
                         }
                         if (!@rename($from, $to)) {
                             $s['errors'][] = '改名失败：' . $from;
+                            $fatal++;
                             continue;
                         }
                         $moved[] = ['from' => $from, 'to' => $to];
                     }
                     $s['renamed'] = $moved;
+                    if ($fatal > 0) {
+                        // 文件没全部挪进快照就清库 = 原件和内容一起丢，必须停手
+                        $s['phase'] = 'error';
+                        $s['errors'][] = '有 ' . $fatal . ' 个目录未能进快照，已停止清空（未动数据库）';
+                        WPBK_Util::log('快照文件失败 ' . $fatal . ' 个目录，熔断清空流程');
+                        break;
+                    }
                     $st = json_decode((string) @file_get_contents($s['db_state']), true);
                     self::write_meta([
                         'time' => time(),
@@ -220,6 +242,7 @@ class WPBK_Gate
                         'tables' => is_array($st) ? (array) ($st['tables'] ?? []) : [],
                         'db_size' => (int) @filesize(self::db_gz()),
                         'dirs' => $moved,
+                        'consumed' => false,
                     ]);
                     // 清空的目录要重新建出来，否则后续推送/上传会失败
                     wp_mkdir_p(WP_CONTENT_DIR . '/uploads');
@@ -302,7 +325,13 @@ class WPBK_Gate
         try {
             switch ($s['phase']) {
                 case 'restore_files':
-                    $dirs = (array) ($m['dirs'] ?? []);
+                    $dirs = self::rollback_plan($m);
+                    if (!$dirs) {
+                        $s['errors'][] = '快照里没有可还原的目录';
+                        $s['phase'] = 'done';
+                        $s['done'] = true;
+                        break;
+                    }
                     $i = (int) $s['file_idx'];
                     while ($i < count($dirs)) {
                         $d = $dirs[$i];
@@ -351,6 +380,11 @@ class WPBK_Gate
                         $s['phase'] = 'done';
                         $s['done'] = true;
                         WPBK_Util::log('回滚完成：' . $s['restored_files'] . ' 个文件 / ' . $s['sql_done'] . ' 条 SQL');
+                        // 快照已被消费（文件已挪回原位、库已导入），留着只会让界面
+                        // 仍显示「可回滚」而实际无从再滚。有错误则保留现场供排查。
+                        if (empty($s['errors'])) {
+                            self::consume_snapshot();
+                        }
                     }
                     break;
 
@@ -379,7 +413,7 @@ class WPBK_Gate
         $phase = $s ? (string) ($s['phase'] ?? '') : '';
         $pct = $phase !== '' && isset($phases[$phase]) ? $phases[$phase] : 0;
         return [
-            'active' => $s && empty($s['done']),
+            'active' => $s && empty($s['done']) && $phase !== 'error',
             'op' => $s ? (string) ($s['op'] ?? '') : '',
             'phase' => $phase,
             'progress' => $pct,
@@ -458,6 +492,58 @@ class WPBK_Gate
     {
         wp_mkdir_p(self::dir());
         @file_put_contents(self::meta_path(), json_encode($m, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    }
+
+    /** 这份快照是否已被回滚消费掉 */
+    private static function consumed($m)
+    {
+        return !empty($m['consumed']);
+    }
+
+    /**
+     * 回滚用改名计划：优先用快照里记的清单。
+     * meta 丢了 / 目录清单空但快照里确实有文件时，按约定布局反推，避免「文件不还原只导库」的半截状态。
+     */
+    private static function rollback_plan($m)
+    {
+        $dirs = (array) (($m['dirs'] ?? []) ?: []);
+        if ($dirs) {
+            return $dirs;
+        }
+        $root = self::dir() . '/files';
+        if (!is_dir($root)) {
+            return [];
+        }
+        $out = [];
+        if (is_dir($root . '/uploads')) {
+            $out[] = ['from' => WP_CONTENT_DIR . '/uploads', 'to' => $root . '/uploads'];
+        }
+        foreach (['themes' => WP_CONTENT_DIR . '/themes', 'plugins' => WP_PLUGIN_DIR] as $k => $dest) {
+            foreach ((array) glob($root . '/' . $k . '/*') as $p) {
+                if (is_dir($p)) {
+                    $out[] = ['from' => $dest . '/' . basename($p), 'to' => $p];
+                }
+            }
+        }
+        return $out;
+    }
+
+    /** 回滚完成后把快照标记为已消费并清掉数据库副本（文件已归位，留着占空间且状态会混淆） */
+    private static function consume_snapshot()
+    {
+        $m = self::meta();
+        if ($m) {
+            $m['consumed'] = true;
+            $m['dirs'] = [];
+            $m['consumed_time'] = time();
+            self::write_meta($m);
+        }
+        @unlink(self::db_gz());
+        @unlink(self::db_plain());
+        @unlink(self::dir() . '/db.state.json');
+        @rmdir(self::dir() . '/files/themes');
+        @rmdir(self::dir() . '/files/plugins');
+        @rmdir(self::dir() . '/files');
     }
 
     private static function wipe_snapshot()
