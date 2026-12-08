@@ -124,19 +124,19 @@ class WPBK_Gate
         return false;
     }
 
-    /** 互斥：同一时间只允许一个任务 */
+    /** 互斥：同一时间只允许一个任务（已完成/已失败的不算占位） */
     public static function busy()
     {
         $j = WPBK_Job::get();
-        if ($j && empty($j['done']) && $j['phase'] !== 'error') {
+        if ($j && !in_array((string) ($j['phase'] ?? ''), ['done', 'error', 'aborted'], true)) {
             return '当前有备份任务在进行（' . $j['phase'] . '）';
         }
         $r = WPBK_Restore::get();
-        if ($r && empty($r['done']) && ($r['phase'] ?? '') !== 'error') {
+        if ($r && !in_array((string) ($r['phase'] ?? ''), ['done', 'error'], true)) {
             return '当前有恢复任务在进行（' . ($r['phase'] ?? '') . '）';
         }
         $g = self::get();
-        if ($g && empty($g['done'])) {
+        if ($g && empty($g['done']) && ($g['phase'] ?? '') !== 'error') {
             return '已有清空/回滚任务在跑';
         }
         return '';
