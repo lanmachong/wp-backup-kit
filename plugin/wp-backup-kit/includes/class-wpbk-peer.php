@@ -286,11 +286,23 @@ class WPBK_Peer
             return new WP_Error('wpbk_no_sess', '接收会话不存在或已过期', ['status' => 404]);
         }
         $seq = (int) $req->get_param('seq');
-        $hex = (string) $req->get_param('data');
-        if ($seq < 0 || $seq >= (int) $meta['blocks'] || !preg_match('/^[0-9a-fA-F]+$/', $hex) || strlen($hex) % 2) {
-            return new WP_Error('wpbk_bad_chunk', '分块数据无效', ['status' => 400]);
+        $enc = (string) $req->get_param('enc');
+        $data = (string) $req->get_param('data');
+        if ($seq < 0 || $seq >= (int) $meta['blocks']) {
+            return new WP_Error('wpbk_bad_chunk', '分块序号越界', ['status' => 400]);
         }
-        $bin = pack('H*', $hex);
+        // 新协议发 base64url（体积只涨 33%，hex 要翻一倍）；旧版源站发的仍是 hex，继续认
+        if ($enc === 'b64') {
+            $bin = base64_decode(strtr($data, '-_', '+/'), true);
+            if ($bin === false) {
+                return new WP_Error('wpbk_bad_chunk', '分块数据无效（base64 解码失败）', ['status' => 400]);
+            }
+        } else {
+            if (!preg_match('/^[0-9a-fA-F]*$/', $data) || strlen($data) % 2) {
+                return new WP_Error('wpbk_bad_chunk', '分块数据无效', ['status' => 400]);
+            }
+            $bin = pack('H*', $data);
+        }
         // 长度必须与 init 时报的 size/block 完全对上。短了就是请求在中途被 truncate，
         // 旧版会照样落盘、照样回 HTTP 200，最后才用整包 sha 报错——问题被拖到最末端。
         $want = self::chunk_len((int) $meta['size'], (int) $meta['block'], (int) $meta['blocks'], $seq);
@@ -308,6 +320,12 @@ class WPBK_Peer
         }
         // 回一个 crc：源站逐块比对，坏块当场重传，不用等整包 sha 才发现
         return ['ok' => true, 'seq' => $seq, 'got' => strlen($bin), 'crc' => hash('crc32b', $bin)];
+    }
+
+    /** base64url：URL / 表单安全，体积只比原文大 33%（hex 要翻一倍） */
+    private static function b64($bin)
+    {
+        return rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
     }
 
     /** 某一块应有的字节数（末块是余数），用于拒收被截断的分块 */
@@ -637,7 +655,8 @@ class WPBK_Peer
             $r = wp_remote_post(self::endpoint($job['base'], '/push/chunk', $job['style']), [
                 'timeout' => 60,
                 'headers' => ['X-WPBK-Key' => $secret, 'Accept' => 'application/json'],
-                'body' => ['key' => $secret, 'id' => $job['id'], 'seq' => $job['seq'], 'data' => bin2hex($bin)],
+                'body' => ['key' => $secret, 'id' => $job['id'], 'seq' => $job['seq'],
+                    'enc' => 'b64', 'data' => self::b64($bin)],
             ]);
             $code = is_wp_error($r) ? 0 : (int) wp_remote_retrieve_response_code($r);
             $body = is_wp_error($r) ? null : json_decode((string) wp_remote_retrieve_body($r), true);
@@ -727,7 +746,8 @@ class WPBK_Peer
             curl_setopt_array($ch, [
                 CURLOPT_POST => true,
                 CURLOPT_POSTFIELDS => http_build_query([
-                    'key' => $secret, 'id' => $job['id'], 'seq' => $seq, 'data' => bin2hex($bin),
+                    'key' => $secret, 'id' => $job['id'], 'seq' => $seq,
+                    'enc' => 'b64', 'data' => self::b64($bin),
                 ]),
                 CURLOPT_HTTPHEADER => [
                     'X-WPBK-Key: ' . $secret,

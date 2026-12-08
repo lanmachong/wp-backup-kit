@@ -248,7 +248,161 @@ class WPBK_Restore
         }
         self::save($state);
         WPBK_Util::log('恢复开始 ' . basename($zip) . ' 文件=' . ($opts['files'] ? '是' : '否') . ' 数据库=' . ($opts['db'] ? '是' : '否'));
+        // 任务落地就自己推自己：线上直推的目标站没有人开着面板，等浏览器来点「继续」= 永远卡 0%
+        self::kick(0);
         return $state;
+    }
+
+    /* ================================================================
+     * 自驱动：恢复任务不能只靠浏览器往前推
+     *
+     * 以前的问题：直推到目标站后自动建了恢复任务，但没有任何人 step 它，
+     * 进度条永远停在 0%，用户以为恢复失败。
+     *
+     * 做法（与 WPvivid 的任务监控同一思路）：
+     *   - 任务落地/每步结束 → 排一次 wp-cron 单次事件，并立刻打一发自己的 REST 端点
+     *   - 该端点跑一步 step，没跑完再排下一次，直到 done
+     *   - 面板开着时前端依然自己循环，两边用一把锁互斥，不会重复干活
+     * 这样即使关掉浏览器、或者目标站根本没人登录，恢复也能跑完。
+     * ============================================================== */
+
+    const DRIVE_HOOK = 'wpbk_drive_restore';
+
+    public static function boot()
+    {
+        add_action('rest_api_init', function () {
+            register_rest_route('wpbk/v1', '/drive', [
+                'methods' => ['GET', 'POST'],
+                'callback' => [__CLASS__, 'r_drive'],
+                // 用任务自身派生的一次性令牌鉴权：恢复期间用户表可能已被替换，
+                // 不能依赖 cookie / nonce，否则导库那一步之后自驱立刻 403。
+                'permission_callback' => '__return_true',
+            ]);
+        });
+        add_action(self::DRIVE_HOOK, [__CLASS__, 'drive']);
+    }
+
+    /** 由任务 id + 开始时间派生，不入库、不可预测 */
+    public static function drive_token(array $s)
+    {
+        return substr(hash_hmac('sha256', 'drive|' . ($s['id'] ?? '') . '|' . ($s['started'] ?? 0), wp_salt('auth')), 0, 32);
+    }
+
+    /** 把「下一步」排进队列，并立刻催一次 */
+    public static function kick($delay = 1)
+    {
+        $s = self::get();
+        if (!$s || (string) ($s['phase'] ?? '') === 'done') {
+            self::stop_drive();
+            return;
+        }
+        if (!wp_next_scheduled(self::DRIVE_HOOK)) {
+            wp_schedule_single_event(time() + max(0, (int) $delay), self::DRIVE_HOOK);
+        }
+        self::spawn();
+    }
+
+    public static function stop_drive()
+    {
+        // 加次数上限：wp_unschedule_event 万一清不掉，while 会把这个请求卡死
+        for ($i = 0; $i < 5; $i++) {
+            $ts = wp_next_scheduled(self::DRIVE_HOOK);
+            if (!$ts) {
+                return;
+            }
+            wp_unschedule_event($ts, self::DRIVE_HOOK);
+        }
+    }
+
+    /** 非阻塞打一发自己的端点：不依赖主机的 wp-cron 是否可用 / 是否被禁用 */
+    private static function spawn()
+    {
+        $s = self::get();
+        if (!$s) {
+            return;
+        }
+        $url = add_query_arg([
+            'rest_route' => '/wpbk/v1/drive',
+            't' => self::drive_token($s),
+        ], home_url('/'));
+        wp_remote_get($url, [
+            // 只为把请求发出去，不等响应。0.05 秒在 HTTPS + 慢 DNS 下常常连都没连上就超时了，
+            // 给到 0.5 秒仍属「发完就走」，不会拖慢当前请求。
+            'timeout' => 0.5,
+            'blocking' => false,
+            'sslverify' => false,
+        ]);
+    }
+
+    /** wp-cron 侧驱动 */
+    public static function drive()
+    {
+        $s = self::get();
+        if (!$s || (string) ($s['phase'] ?? '') === 'done') {
+            self::stop_drive();
+            return;
+        }
+        self::run_drive($s);
+    }
+
+    /** 真正干活：跑一步，没跑完再排下一步 */
+    private static function run_drive(array $s)
+    {
+        // 面板开着时前端正在循环，让给它；拿不到锁就过几秒再看
+        if (!WPBK_Util::lock('restore_step', 180)) {
+            self::kick(5);
+            return;
+        }
+        $before = (int) ($s['idx'] ?? 0) . '|' . (string) ($s['phase'] ?? '');
+        try {
+            $st = self::step(15.0);
+            if (!empty($st['error'])) {
+                WPBK_Util::log('恢复自驱：' . $st['error']);
+            }
+        } catch (Throwable $e) {
+            WPBK_Util::log('恢复自驱异常：' . $e->getMessage());
+        }
+        WPBK_Util::unlock('restore_step');
+
+        $s = self::get();
+        if (!$s || (string) ($s['phase'] ?? '') === 'done') {
+            self::stop_drive();
+            return;
+        }
+        // 连续多轮原地踏步就停手，别把站点打爆（日志里留现场，等人看）
+        $after = (int) ($s['idx'] ?? 0) . '|' . (string) ($s['phase'] ?? '');
+        $s['drive_stall'] = ($before === $after) ? ((int) ($s['drive_stall'] ?? 0) + 1) : 0;
+        self::save($s);
+        if ((int) $s['drive_stall'] >= 20) {
+            WPBK_Util::log('恢复自驱：连续 20 轮没有进展，已暂停自动推进（可手动点继续或中止）');
+            self::stop_drive();
+            return;
+        }
+        self::kick(1);
+    }
+
+    /** REST 端点：外部（自己 / 主机 cron）触发一次推进 */
+    public static function r_drive($req)
+    {
+        $s = self::get();
+        if (!$s) {
+            return new WP_REST_Response(['ok' => true, 'phase' => 'none'], 200);
+        }
+        $t = (string) $req->get_param('t');
+        if (!hash_equals(self::drive_token($s), $t)) {
+            return new WP_REST_Response(['ok' => false, 'why' => 'bad token'], 403);
+        }
+        if ((string) ($s['phase'] ?? '') === 'done') {
+            self::stop_drive();
+            return new WP_REST_Response(['ok' => true, 'phase' => 'done'], 200);
+        }
+        self::run_drive($s);
+        $s = self::get();
+        return new WP_REST_Response([
+            'ok' => true,
+            'phase' => (string) ($s['phase'] ?? ''),
+            'progress' => (int) ($s['progress'] ?? 0),
+        ], 200);
     }
 
     public static function step($budget = 10.0)
@@ -951,6 +1105,9 @@ class WPBK_Restore
         $s['finished'] = time();
         WPBK_Util::log('恢复完成 ' . $s['file'] . '：文件 ' . $s['written'] . ' 个，SQL ' . $s['db_stmts'] . ' 条，错误 ' . count($s['errs']) . '/' . count($s['db_errs']));
         WPBK_Util::unlock('restore');
+        WPBK_Util::unlock('restore_step');
+        // 导库会把源站的 cron 数组一起带进来，顺手把自驱事件清干净，别让任务复活
+        self::stop_drive();
         return $s;
     }
 
@@ -1037,6 +1194,8 @@ class WPBK_Restore
         @unlink($s['list_file'] ?? '');
         @unlink(self::state_file());
         WPBK_Util::unlock('restore');
+        WPBK_Util::unlock('restore_step');
+        self::stop_drive();
         WPBK_Util::log('恢复已中止');
     }
 }
