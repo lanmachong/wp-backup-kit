@@ -349,6 +349,8 @@ class WPBK_Job
         foreach ($map as $old => $m) {
             $pairs[$old] = $m['n'];
         }
+        // 后缀索引一次建好：样式里每个 url(...) 都要查，逐个重建太浪费
+        $pairs_idx = $pairs ? WPBK_WebP::basename_index($pairs) : null;
         $fh = fopen($job['list_file'], 'rb');
         if (!$fh) {
             throw new RuntimeException('待打包清单丢失');
@@ -378,7 +380,7 @@ class WPBK_Job
                 $enc = $raw === false ? false : WPBK_Url::encode($raw, $needles, $host_re);
                 if ($enc !== false && $pairs) {
                     // 克隆档图片已改名成 .webp，样式里 url(...jpg) 不改就是 404
-                    $enc = WPBK_WebP::rewrite($enc, $pairs);
+                    $enc = WPBK_WebP::rewrite($enc, $pairs, $pairs_idx);
                 }
                 if ($enc === false || $enc === $raw) {
                     $arch->add_file($rel, $abs);
