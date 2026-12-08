@@ -258,8 +258,11 @@ class WPBK_API
         self::guard();
         self::long();
         $st = WPBK_Job::step(12.0);
-        if (isset($st['error'])) {
+        if (!empty($st['error'])) {
             self::fail($st['error']);
+        }
+        if (($st['phase'] ?? '') === 'error') {
+            self::fail('备份失败，日志里有具体原因（可能是某个文件读取失败或磁盘空间不足）');
         }
         self::ok(self::job_payload($st));
     }
@@ -433,7 +436,7 @@ class WPBK_API
         self::guard();
         self::long();
         $st = WPBK_Restore::step(10.0);
-        if (isset($st['error'])) {
+        if (!empty($st['error'])) {
             self::fail($st['error']);
         }
         self::ok(self::restore_payload($st));
