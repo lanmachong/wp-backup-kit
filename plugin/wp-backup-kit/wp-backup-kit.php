@@ -4,7 +4,7 @@
  * Plugin URI:  https://github.com/lanmachong/wp-backup-kit
  * Description: 体积小、速度快、引用不断链的 WordPress 备份工具。完整 / 精简 / 克隆三种模式，支持在线恢复（可断点续跑）与面板一键更新。
  * Update URI:  https://github.com/lanmachong/wp-backup-kit
- * Version:     0.1.40
+ * Version:     0.1.41
  * Author:      懒码虫
  * License:     GPL-2.0-or-later
  * Text Domain: wp-backup-kit
@@ -14,7 +14,7 @@
 
 defined('ABSPATH') || exit;
 
-define('WPBK_VERSION', '0.1.40');
+define('WPBK_VERSION', '0.1.41');
 define('WPBK_FILE', __FILE__);
 define('WPBK_DIR', plugin_dir_path(__FILE__));
 define('WPBK_URL', plugin_dir_url(__FILE__));
@@ -41,9 +41,11 @@ add_action('wpbk_cleanup', function () {
 });
 
 add_action('plugins_loaded', function () {
+    // 线上克隆的 REST 路由必须在所有请求上注册：REST 请求里 is_admin() 是 false，
+    // 放进去就会出现「No route was found matching the URL and request method」。
+    WPBK_Peer::init();
     if (is_admin()) {
         WPBK_Admin::init();
-        WPBK_Peer::init();
         WPBK_Updater::init();
     }
     if (defined('WP_CLI') && WP_CLI) {
