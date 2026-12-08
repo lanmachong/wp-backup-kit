@@ -126,7 +126,15 @@ class WPBK_Updater
                 '1x' => WPBK_URL . 'assets/icon.svg',
             ],
             'sections' => [
-                'description' => '三种模式（完整 / 精简 / 克隆）共用一套流式引擎，支持目录自选与一键恢复。',
+                'description' => '<p>让 WordPress 备份「更小、更快、不断链」。完整 / 精简 / 克隆三档体积共用一套流式引擎，目录自选，恢复可断点续跑且不必重新登录。</p>'
+                    . '<ul>'
+                    . '<li><strong>三档体积</strong>：完整（原图 + 缩略图，灾备可编辑）｜精简（去缩略图、缓存、日志等可再生数据）｜克隆（只留前端引用的图并压缩，适合网站移植）。</li>'
+                    . '<li><strong>目录自选</strong>：扫描结果即备份范围，勾选才打包，实时预估体积，不为空目录背整包。</li>'
+                    . '<li><strong>一键恢复</strong>：分批执行、断点续跑；源站链接换占位符，恢复时按目标站做序列化安全的替换，换域名不断链。</li>'
+                    . '<li><strong>重置网站</strong>：输入 reset 把站点还原到初始状态，插件和主题（含未激活的）原样保留，可一键回滚。</li>'
+                    . '<li><strong>线上克隆</strong>：两端密钥配对，无需账号密码；按克隆模式边扫边推，不生成中间包，支持测试连接与中止。</li>'
+                    . '</ul>'
+                    . '<p>面板支持一键更新。PHP 7.4+ / WordPress 6.0+。</p>',
                 'changelog' => '<pre>' . esc_html($rel['notes']) . '</pre>',
             ],
         ];
@@ -171,6 +179,9 @@ class WPBK_Updater
     {
         WPBK_Admin::guard();
         [$has, $ver, $rel] = self::compare(true);
+        if (!$ver) {
+            wp_send_json_error(['message' => '连不上 GitHub 更新接口（可能是主机出站限制），无法更新。可到仓库 Releases 页手动下载 zip 上传。']);
+        }
         if (!$has) {
             wp_send_json_error(['message' => '已是最新版本 v' . WPBK_VERSION]);
         }

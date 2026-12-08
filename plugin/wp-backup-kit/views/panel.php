@@ -52,7 +52,7 @@ $mode_start = isset($profiles['slim']) ? 'slim' : (string) key($profiles);
         </div>
         <div class="wpbk-head-side">
             <div class="wpbk-disk">
-                <span class="wpbk-hint">剩余磁盘</span>
+                <span class="wpbk-hint">物理服务器剩余磁盘</span>
                 <b id="wpbk-disk-free"><?php echo esc_html($fmt($space_free)); ?></b>
                 <span class="wpbk-hint">/ 共</span>
                 <b id="wpbk-disk-total"><?php echo esc_html($fmt($space_total)); ?></b>

@@ -1074,15 +1074,20 @@
         var $note = $('#wpbk-update-note').removeClass('wpbk-err').text('');
         api('wpbk_update_check').then(function (d) {
             d = d || {};
+            var cur = d.installed || '';
+            if (d.api_ok === false) {
+                $note.addClass('wpbk-err').text('连不上 GitHub 更新接口（可能是主机出站限制），无法确认是否有新版本。当前 v' + cur + '，可到仓库 Releases 页手动下载 zip。');
+                return;
+            }
             if (d.has_update) {
-                $note.text('发现新版本 v' + (d.latest || '') + '（当前 v' + (d.current || '') + '） ');
+                $note.text('发现新版本 v' + (d.latest || '') + '（当前 v' + cur + '） ');
                 $('<button type="button" class="button button-small">').text('立即更新')
                     .on('click', function () {
                         doUpdate($(this));
                     })
                     .appendTo($note);
             } else {
-                $note.text('已是最新版本 v' + (d.current || ''));
+                $note.text('已是最新版本 v' + cur);
             }
         }, function (err) {
             $note.addClass('wpbk-err').text(err.message);
