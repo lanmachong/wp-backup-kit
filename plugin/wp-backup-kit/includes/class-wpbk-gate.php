@@ -5,8 +5,8 @@
  * 快照不复制整站，用「目录改名」代替拷贝：
  *   - 数据库：全表 dump（含用户表）→ .wpbk-snapshot/db.sql.gz
  *   - 文件：把要清空的目录整体 rename 进快照目录（同分区，秒级、零拷贝、100% 可还原）
- * 清空范围 A：内容表清空 + uploads 清空 + 非激活主题/插件挪走；
- * 保留：表结构、当前管理员账号、激活主题/插件、本插件自身。
+ * 重置范围：内容表清空 + uploads 清空；插件与主题（含未激活的）一律不碰。
+ * 保留：表结构、当前管理员账号、全部插件/主题、本插件自身。
  */
 defined('ABSPATH') || exit;
 
@@ -15,8 +15,8 @@ class WPBK_Gate
     const OPT = 'wpbk_gate';
     const SNAP = '.wpbk-snapshot';
 
-    /** 确认词：中文 / 英文任一匹配（大小写、首尾空格忽略） */
-    const W_PURGE = ['确认清空', 'confirm purge'];
+    /** 确认词：WP Reset 风格，输入 reset（保留旧词兼容老配置；大小写、首尾空格忽略） */
+    const W_PURGE = ['reset', '确认清空', 'confirm purge'];
     const W_ROLLBACK = ['确认回滚', 'confirm rollback'];
 
     /** 清空时整表清掉的内容表（保留 options / users / usermeta 等运行必需） */
@@ -105,8 +105,8 @@ class WPBK_Gate
 
     public static function word($kind)
     {
-        // 走 __() 便于其他语言用户按界面语言输入；中英任一匹配即通过
-        return $kind === 'rollback' ? __('确认回滚', 'wp-backup-kit') : __('确认清空', 'wp-backup-kit');
+        // 重置走 WP Reset 风格的 reset，不做本地化（输入词必须与界面完全一致）
+        return $kind === 'rollback' ? __('确认回滚', 'wp-backup-kit') : 'reset';
     }
 
     public static function check_word($input, $kind)
@@ -446,44 +446,13 @@ class WPBK_Gate
 
     // ---------------------------------------------------------------- 内部
 
-    /** 生成改名计划：uploads 整体、非激活主题、非激活插件（本插件永不挪） */
+    /** 生成改名计划：只挪 uploads。插件与主题（含未激活的）一律不碰。 */
     private static function plan_renames()
     {
         $out = [];
         $uploads = WP_CONTENT_DIR . '/uploads';
         if (is_dir($uploads)) {
             $out[] = [$uploads, self::dir() . '/files/uploads'];
-        }
-
-        $keep_theme = [get_template(), get_stylesheet(), defined('WP_DEFAULT_THEME') ? WP_DEFAULT_THEME : 'twentytwentyfour'];
-        foreach ((array) glob(WP_CONTENT_DIR . '/themes/*') as $p) {
-            if (!is_dir($p)) {
-                continue;
-            }
-            $name = basename($p);
-            if (in_array($name, $keep_theme, true)) {
-                continue;
-            }
-            $out[] = [$p, self::dir() . '/files/themes/' . $name];
-        }
-
-        $self = basename(dirname(WPBK_FILE));
-        $keep_plugin = [$self];
-        foreach ((array) get_option('active_plugins', []) as $a) {
-            $a = (string) $a;
-            if ($a !== '') {
-                $keep_plugin[] = explode('/', $a)[0];
-            }
-        }
-        foreach ((array) glob(WP_PLUGIN_DIR . '/*') as $p) {
-            if (!is_dir($p)) {
-                continue;
-            }
-            $name = basename($p);
-            if (in_array($name, $keep_plugin, true)) {
-                continue;
-            }
-            $out[] = [$p, self::dir() . '/files/plugins/' . $name];
         }
         return $out;
     }

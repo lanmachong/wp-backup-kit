@@ -580,18 +580,18 @@ class WPBK_API
     public static function peer_test()
     {
         self::guard();
-        $p = WPBK_Peer::parse_pair((string) ($_POST['pair'] ?? ''));
-        if (empty($p['base']) || empty($p['secret'])) {
+        [$base, $secret] = WPBK_Peer::parse_pair((string) ($_POST['pair'] ?? ''));
+        if ($base === '' || !preg_match('/^[a-f0-9]{64}$/i', $secret)) {
             self::fail('配对串格式不对，应为「https://目标站||密钥」');
         }
         $t0 = microtime(true);
-        $r = WPBK_Peer::ping($p['base'], $p['secret']);
+        $r = WPBK_Peer::ping($base, $secret);
         if (!empty($r['error'])) {
             self::fail('连不上：' . $r['error']);
         }
         self::ok([
             'ok' => true,
-            'target' => $p['base'],
+            'target' => $base,
             'version' => (string) ($r['version'] ?? ''),
             'disk_free' => (int) ($r['disk_free'] ?? 0),
             'ms' => (int) round((microtime(true) - $t0) * 1000),
@@ -602,11 +602,11 @@ class WPBK_API
     {
         self::guard();
         self::long();
-        $p = WPBK_Peer::parse_pair((string) ($_POST['pair'] ?? ''));
-        if (empty($p['base']) || empty($p['secret'])) {
+        [$base, $secret] = WPBK_Peer::parse_pair((string) ($_POST['pair'] ?? ''));
+        if ($base === '' || !preg_match('/^[a-f0-9]{64}$/i', $secret)) {
             self::fail('配对串格式不对，应为「https://目标站||密钥」');
         }
-        $ping = WPBK_Peer::ping($p['base'], $p['secret']);
+        $ping = WPBK_Peer::ping($base, $secret);
         if (!empty($ping['error'])) {
             self::fail('目标站连不上：' . $ping['error']);
         }
@@ -620,8 +620,8 @@ class WPBK_API
             }
         }
         update_option(self::PUSH_OPT, [
-            'base' => (string) $p['base'],
-            'secret' => (string) $p['secret'],
+            'base' => (string) $base,
+            'secret' => (string) $secret,
             'phase' => 'build',
             'started' => time(),
             'hb' => time(),

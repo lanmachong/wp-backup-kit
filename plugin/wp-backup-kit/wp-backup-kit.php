@@ -2,9 +2,15 @@
 /**
  * Plugin Name: WP 备份工具箱
  * Plugin URI:  https://github.com/lanmachong/wp-backup-kit
- * Description: 体积小、速度快、引用不断链的 WordPress 备份工具。完整 / 精简 / 克隆三种模式，支持在线恢复（可断点续跑）与面板一键更新。
+ * Description: 让 WordPress 备份「更小、更快、不断链」。完整 / 精简 / 克隆三档体积共用一套流式引擎，目录自选，恢复可断点续跑且不必重新登录。<br>
+ *              · <strong>三档体积</strong>：完整（原图 + 缩略图，灾备可编辑）｜精简（去缩略图、缓存、日志等可再生数据）｜克隆（只留前端引用的图并压缩，适合网站移植）。<br>
+ *              · <strong>目录自选</strong>：扫描结果即备份范围，勾选才打包，实时预估体积，不为空目录背整包。<br>
+ *              · <strong>一键恢复</strong>：分批执行、断点续跑；源站链接换占位符，恢复时按目标站做序列化安全的替换，换域名不断链。<br>
+ *              · <strong>重置网站</strong>：输入 reset 把站点还原到初始状态，插件和主题（含未激活的）原样保留，可一键回滚。<br>
+ *              · <strong>线上克隆</strong>：两端密钥配对，无需账号密码；按克隆模式边扫边推，不生成中间包，支持测试连接与中止。<br>
+ *              面板支持一键更新。PHP 7.4+ / WordPress 6.0+。
  * Update URI:  https://github.com/lanmachong/wp-backup-kit
- * Version:     1.0.6
+ * Version:     1.0.7
  * Author:      懒码虫
  * License:     GPL-2.0-or-later
  * Text Domain: wp-backup-kit
@@ -14,7 +20,7 @@
 
 defined('ABSPATH') || exit;
 
-define('WPBK_VERSION', '1.0.6');
+define('WPBK_VERSION', '1.0.7');
 define('WPBK_FILE', __FILE__);
 define('WPBK_DIR', plugin_dir_path(__FILE__));
 define('WPBK_URL', plugin_dir_url(__FILE__));

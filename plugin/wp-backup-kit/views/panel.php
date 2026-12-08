@@ -281,12 +281,12 @@ $mode_start = isset($profiles['slim']) ? 'slim' : (string) key($profiles);
             <p class="wpbk-hint">这两个操作会大范围改动站点，只能在想清楚之后用。都需要输入确认词才能点，按钮解锁只是防手滑，真正的校验在服务端。</p>
 
             <div class="wpbk-danger-block">
-                <h3>清空网站</h3>
-                <p class="wpbk-hint">先把当前站做一份回滚快照，再清空数据库所有 wp_ 表的数据和 uploads / plugins / themes。保留表结构、保留管理员账号、保留本插件自身。适合「目标站是带 demo 内容的新站，先清干净再接收」。</p>
+                <h3>重置网站（reset）</h3>
+                <p class="wpbk-hint">先把当前站做一份回滚快照，再把内容表与 uploads 清空，还原到初始状态。<strong>插件和主题（包括未激活的）一律保留</strong>，表结构、管理员账号、本插件自身也保留。适合「目标站是带 demo 内容的新站，先清干净再接收」。输入 <code>reset</code> 解锁。</p>
                 <div class="wpbk-row">
-                    <input type="text" class="wpbk-word" id="wpbk-purge-word" data-word="确认清空" data-btn="#wpbk-purge-start"
-                           placeholder="输入：确认清空" autocomplete="off" spellcheck="false">
-                    <button type="button" class="button button-link-delete" id="wpbk-purge-start" disabled>执行清空</button>
+                    <input type="text" class="wpbk-word" id="wpbk-purge-word" data-word="reset" data-btn="#wpbk-purge-start"
+                           placeholder="输入：reset" autocomplete="off" spellcheck="false">
+                    <button type="button" class="button button-link-delete" id="wpbk-purge-start" disabled>执行重置</button>
                 </div>
                 <div class="wpbk-progress" id="wpbk-purge-prog">
                     <div class="wpbk-progress-meta">
@@ -304,7 +304,7 @@ $mode_start = isset($profiles['slim']) ? 'slim' : (string) key($profiles);
 
             <div class="wpbk-danger-block">
                 <h3>回滚到上一次操作前</h3>
-                <p class="wpbk-hint">恢复、清空、直推之前都会自动留一份快照（全量数据库 + 会被改动的那部分文件），只保留最近一份。回滚就是用这份快照把站还原到那次操作之前。</p>
+                <p class="wpbk-hint">恢复、重置、直推之前都会自动留一份快照（全量数据库 + 会被改动的那部分文件），只保留最近一份。回滚就是用这份快照把站还原到那次操作之前。</p>
                 <p class="wpbk-snap" id="wpbk-snap-info">正在读取快照状态…</p>
                 <div class="wpbk-row">
                     <input type="text" class="wpbk-word" id="wpbk-rollback-word" data-word="确认回滚" data-btn="#wpbk-rollback-start" data-need-snap="1"
@@ -331,77 +331,85 @@ $mode_start = isset($profiles['slim']) ? 'slim' : (string) key($profiles);
     <div class="wpbk-pane" data-pane="clone" id="wpbk-pane-clone">
 
         <section class="wpbk-card">
-            <h2 class="wpbk-card-title">① 本机作为接收端</h2>
-            <p class="wpbk-hint">把下面这串配对串交给另一台站，它就能把整站推到本机。配对串等于钥匙：谁拿到谁就能覆盖本机数据，别贴到公开的地方。</p>
+            <h2 class="wpbk-card-title">线上克隆</h2>
+            <p class="wpbk-hint">两端装同一个插件，靠一串配对码互相认，不需要 WordPress 账号密码。先选本机角色：</p>
 
             <p class="wpbk-field">
-                <label for="wpbk-pair" class="wpbk-label">配对串（地址||密钥）</label>
-                <span class="wpbk-inline">
-                    <input type="text" id="wpbk-pair" value="" readonly onclick="this.select()" placeholder="正在读取…">
-                    <button type="button" class="button" id="wpbk-pair-copy">复制</button>
-                    <button type="button" class="button" id="wpbk-pair-rotate">换密钥</button>
-                </span>
-            </p>
-            <p class="wpbk-hint">换密钥会让旧串立刻失效（正在推的对方会断）。</p>
-
-            <p class="wpbk-row">
-                <label class="wpbk-check">
-                    <input type="checkbox" id="wpbk-receiving" value="1">
-                    允许接收推送
-                </label>
-                <span class="wpbk-hint" id="wpbk-receiving-note">关掉之后对方推过来的请求会被直接拒绝。</span>
+                <label for="wpbk-peer-role" class="wpbk-label">本机角色</label>
+                <select id="wpbk-peer-role">
+                    <option value="source">源站 — 把本站推到目标站</option>
+                    <option value="target">目标站 — 接收别站推来的整站</option>
+                </select>
             </p>
 
-            <div class="wpbk-tablewrap">
-                <table class="widefat striped wpbk-table" id="wpbk-recv-table">
-                    <thead>
-                        <tr>
-                            <th>时间</th>
-                            <th>来源</th>
-                            <th>数据量</th>
-                            <th>结果</th>
-                            <th>备注</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <tr class="wpbk-empty"><td colspan="5" class="wpbk-hint">还没有接收记录。</td></tr>
-                    </tbody>
-                </table>
-            </div>
-        </section>
-
-        <section class="wpbk-card">
-            <h2 class="wpbk-card-title">② 本机作为源站，直推到别站</h2>
-            <p class="wpbk-hint">把本机整站按克隆规则（转 WebP 82、不留原图、只留被引用的图）边扫边推，目标站直接落盘。</p>
-            <div class="wpbk-warn">
-                直推不生成备份包，扫描 → 转码 → 分块 → 直接写进目标站。目标站原有数据会被覆盖；如果你想先清干净再接收，请到目标站勾「清空网站」。
-            </div>
-
-            <p class="wpbk-field">
-                <label for="wpbk-push-pair" class="wpbk-label">目标站配对串</label>
-                <input type="text" id="wpbk-push-pair" placeholder="https://目标站.com||64 位密钥" autocomplete="off" spellcheck="false">
-            </p>
-
-            <div class="wpbk-row">
-                <button type="button" class="button" id="wpbk-push-test">测试连接</button>
-                <button type="button" class="button button-primary" id="wpbk-push-start">开始直推</button>
-                <button type="button" class="button" id="wpbk-push-abort" disabled>中止</button>
-            </div>
-            <p class="wpbk-hint" id="wpbk-push-msg"></p>
-
-            <div class="wpbk-progress" id="wpbk-push-prog">
-                <div class="wpbk-progress-meta">
-                    <span class="wpbk-progress-pct">0%</span>
-                    <span class="wpbk-progress-phase"></span>
+            <div class="wpbk-peer-role" data-for="source">
+                <div class="wpbk-warn">
+                    直推按克隆规则（转 WebP、不留原图、只留被引用的图）边扫边推，不生成备份包。目标站原有内容会被覆盖；想先清干净再接收，到目标站做一次重置再推。
                 </div>
-                <div class="wpbk-progress-track"><div class="wpbk-progress-fill" style="width:0%"></div></div>
-                <p class="wpbk-progress-note"></p>
+                <p class="wpbk-field">
+                    <label for="wpbk-push-pair" class="wpbk-label">目标站配对码</label>
+                    <input type="text" id="wpbk-push-pair" placeholder="https://目标站.com||64 位密钥" autocomplete="off" spellcheck="false">
+                </p>
+                <p class="wpbk-hint">到目标站切到「目标站」角色，复制那串配对码粘到这里。格式：<code>https://目标站||密钥</code></p>
+                <div class="wpbk-row">
+                    <button type="button" class="button" id="wpbk-push-test">测试连接</button>
+                    <button type="button" class="button button-primary" id="wpbk-push-start">开始直推</button>
+                    <button type="button" class="button" id="wpbk-push-abort" disabled>中止</button>
+                </div>
+                <p class="wpbk-hint" id="wpbk-push-msg"></p>
+
+                <div class="wpbk-progress" id="wpbk-push-prog">
+                    <div class="wpbk-progress-meta">
+                        <span class="wpbk-progress-pct">0%</span>
+                        <span class="wpbk-progress-phase"></span>
+                    </div>
+                    <div class="wpbk-progress-track"><div class="wpbk-progress-fill" style="width:0%"></div></div>
+                    <p class="wpbk-progress-note"></p>
+                </div>
+
+                <details class="wpbk-logbox">
+                    <summary>运行日志</summary>
+                    <pre class="wpbk-log" id="wpbk-push-log"></pre>
+                </details>
             </div>
 
-            <details class="wpbk-logbox">
-                <summary>运行日志</summary>
-                <pre class="wpbk-log" id="wpbk-push-log"></pre>
-            </details>
+            <div class="wpbk-peer-role" data-for="target" style="display:none">
+                <p class="wpbk-hint">把下面这串配对码交给源站。配对码等于钥匙：谁拿到谁就能覆盖本机数据，别贴到公开的地方。格式：<code>https://目标站||密钥</code></p>
+                <p class="wpbk-field">
+                    <label for="wpbk-pair" class="wpbk-label">本机配对码（地址||密钥）</label>
+                    <span class="wpbk-inline">
+                        <input type="text" id="wpbk-pair" value="" readonly onclick="this.select()" placeholder="正在读取…">
+                        <button type="button" class="button" id="wpbk-pair-copy">复制</button>
+                        <button type="button" class="button" id="wpbk-pair-rotate">换密钥</button>
+                    </span>
+                </p>
+                <p class="wpbk-hint">换密钥会让旧串立刻失效（正在推的对方会断）。</p>
+
+                <p class="wpbk-row">
+                    <label class="wpbk-check">
+                        <input type="checkbox" id="wpbk-receiving" value="1">
+                        允许接收推送
+                    </label>
+                    <span class="wpbk-hint" id="wpbk-receiving-note">关掉之后对方推过来的请求会被直接拒绝。</span>
+                </p>
+
+                <div class="wpbk-tablewrap">
+                    <table class="widefat striped wpbk-table" id="wpbk-recv-table">
+                        <thead>
+                            <tr>
+                                <th>时间</th>
+                                <th>来源</th>
+                                <th>数据量</th>
+                                <th>结果</th>
+                                <th>备注</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr class="wpbk-empty"><td colspan="5" class="wpbk-hint">还没有接收记录。</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
         </section>
     </div>
 </div>

@@ -656,7 +656,7 @@
     });
 
     /* ============================================================
-     * 八、危险区：清空 / 回滚
+     * 八、危险区：重置 / 回滚
      * ========================================================== */
 
     var snapReady = false;
@@ -689,12 +689,12 @@
             var s = d.snapshot || {};
             snapReady = !!s.exists;
             if (snapReady) {
-                var ops = { purge: '清空网站', restore: '恢复', push: '线上直推' };
+                var ops = { purge: '重置网站', restore: '恢复', push: '线上直推' };
                 $info.addClass('is-on').text('快照时间 ' + fmtTime(s.time) + ' · ' + human(s.size)
                     + ' · ' + (s.files || 0) + ' 个文件'
                     + (d.last_op ? '（上次操作：' + (ops[d.last_op] || d.last_op) + '）' : ''));
             } else {
-                $info.removeClass('is-on').text('暂无快照。做过一次恢复 / 清空 / 直推之后才会生成。');
+                $info.removeClass('is-on').text('暂无快照。做过一次恢复 / 重置 / 直推之后才会生成。');
             }
             if (d.words) {
                 if (d.words.purge) {
@@ -710,7 +710,7 @@
         });
     }
 
-    // 清空网站：先做快照再清空
+    // 重置网站：先做快照再重置
     purgeRef = runner({
         startAction: 'wpbk_gate_purge_start',
         stepAction: 'wpbk_gate_purge_step',
@@ -738,7 +738,7 @@
             pushLog('#wpbk-purge-log', (phaseText(d.phase) || '') + ' ' + (d.progress || 0) + '% ' + parts.join(' · '));
         },
         onDone: function (res) {
-            var text = '清空完成：删掉 ' + (res.deleted_files || 0) + ' 个文件、清掉 '
+            var text = '重置完成：删掉 ' + (res.deleted_files || 0) + ' 个文件、清掉 '
                 + (res.cleared_tables || 0) + ' 张表的数据，快照 ' + human(res.snapshot_size)
                 + '，用时 ' + (res.seconds || 0) + ' 秒';
             paintProgress('#wpbk-purge-prog', 100, '完成', text, 'ok');
@@ -756,7 +756,7 @@
     $('#wpbk-purge-start').on('click', function () {
         var word = $.trim($('#wpbk-purge-word').val());
         clearLog('#wpbk-purge-log');
-        paintProgress('#wpbk-purge-prog', 0, '准备中', '先做回滚快照，再清空…');
+        paintProgress('#wpbk-purge-prog', 0, '准备中', '先做回滚快照，再重置…');
         purgeRef.run({ confirm: word, snapshot: 1 });
     });
 
@@ -1008,6 +1008,24 @@
         push.abort();
     });
 
+    // 线上克隆：一个卡片，按角色切换源站 / 目标站
+    function switchPeerRole(role) {
+        $('.wpbk-peer-role').each(function () {
+            var $this = $(this);
+            if ($this.attr('data-for') === role) {
+                $this.show();
+            } else {
+                $this.hide();
+            }
+        });
+        if (role === 'target') {
+            loadPeer();
+        }
+    }
+    $('#wpbk-peer-role').on('change', function () {
+        switchPeerRole($(this).val());
+    });
+
     /* ============================================================
      * 十、面板初始化
      * ========================================================== */
@@ -1102,6 +1120,7 @@
         loadInfo();
         loadGate();
         loadPeer();
+        switchPeerRole($('#wpbk-peer-role').val() || 'source');
 
         // 接管上次没跑完的任务：刷新页面后照样能接着跑
         backup.resume();
