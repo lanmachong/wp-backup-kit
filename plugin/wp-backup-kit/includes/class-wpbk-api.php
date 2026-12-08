@@ -774,19 +774,28 @@ class WPBK_API
         $rel = WPBK_Updater::latest(true);
         if (!$rel) {
             self::ok([
+                // installed 与 current 双写：前端历史上读过两个名字，避免再出现「当前 v」后面空着
+                'installed' => WPBK_VERSION,
                 'current' => WPBK_VERSION,
                 'latest' => '',
                 'has_update' => false,
+                'api_ok' => false,
                 'notes' => '',
                 'url' => '',
                 'error' => '取不到最新版本（网络不通或 Release 里没有安装包）',
             ]);
         }
         $has = version_compare(WPBK_VERSION, (string) $rel['version'], '<');
+        if ($has) {
+            // 面板检查到新版本后，顺手刷掉 WP 的更新 transient，插件页才会立刻出现「有更新」
+            delete_site_transient('update_plugins');
+        }
         self::ok([
+            'installed' => WPBK_VERSION,
             'current' => WPBK_VERSION,
             'latest' => (string) $rel['version'],
             'has_update' => $has,
+            'api_ok' => true,
             'notes' => mb_substr((string) ($rel['notes'] ?? ''), 0, 600),
             'url' => (string) ($rel['url'] ?? ''),
             'error' => '',

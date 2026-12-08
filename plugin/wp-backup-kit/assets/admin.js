@@ -1075,17 +1075,17 @@
         var $note = $('#wpbk-update-note').removeClass('wpbk-err').text('');
         api('wpbk_update_check').then(function (d) {
             d = d || {};
-            var cur = d.installed || '';
+            var cur = d.installed || d.current || '';
             if (d.api_ok === false) {
                 $note.addClass('wpbk-err').text('连不上 GitHub 更新接口（可能是主机出站限制），无法确认是否有新版本。当前 v' + cur + '，可到仓库 Releases 页手动下载 zip。');
                 return;
             }
             if (d.has_update) {
                 $note.text('发现新版本 v' + (d.latest || '') + '（当前 v' + cur + '） ');
-                $('<button type="button" class="button button-small">').text('立即更新')
-                    .on('click', function () {
-                        doUpdate($(this));
-                    })
+                // 不在面板里偷偷升级，跳到插件页让 WP 走它自己的更新流程（有失败回滚、有日志）
+                $('<a class="button button-small">')
+                    .attr('href', 'plugins.php?s=' + encodeURIComponent('wp-backup-kit'))
+                    .text('立即更新')
                     .appendTo($note);
             } else {
                 $note.text('已是最新版本 v' + cur);
@@ -1096,23 +1096,6 @@
             $btn.prop('disabled', false).text('检查更新');
         });
     });
-
-    function doUpdate($btn) {
-        $btn.prop('disabled', true).text('更新中…');
-        var $note = $('#wpbk-update-note');
-        api('wpbk_update_do').then(function (d) {
-            $note.removeClass('wpbk-err').text('已更新到 v' + ((d && d.version) || '') + '，刷新页面加载新版。 ');
-            $('<button type="button" class="button button-small">').text('刷新')
-                .on('click', function () {
-                    window.location.reload();
-                })
-                .appendTo($note);
-            $btn.remove();
-        }, function (err) {
-            $note.addClass('wpbk-err').text(err.message);
-            $btn.prop('disabled', false).text('立即更新');
-        });
-    }
 
     $(function () {
         var saved = 'backup';

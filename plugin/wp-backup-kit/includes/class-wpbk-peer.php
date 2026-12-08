@@ -16,8 +16,11 @@ class WPBK_Peer
     const OPT_CONF = 'wpbk_peer';       // 目标站配置：secret / restore / max_bytes / created
     const OPT_PUSH = 'wpbk_push';       // 源站推送任务
     const NS = 'wpbk/v1';
-    const BLOCK = 2097152;              // 默认 2MB/块（hex 后 4MB 文本）
-    const MIN_BLOCK = 262144;           // 512KB 下限
+    // 512KB/块（hex 后约 1MB 文本）。原来 2MB/块 = 4MB 文本，实测在 Hostinger 上会被
+    // WAF / post_max_size 在边界上截断：块照样落盘、HTTP 200，但内容少一截，最后整包 sha 才报错。
+    // 块小一点 + 每块带 crc，坏块当场重传，不会推完 100 多 MB 才发现。
+    const BLOCK = 524288;               // 默认 512KB/块（hex 后约 1MB 文本）
+    const MIN_BLOCK = 262144;           // 256KB 下限
     const MAX_RETRY = 3;
 
     public static function init()
@@ -282,10 +285,18 @@ class WPBK_Peer
         }
         $seq = (int) $req->get_param('seq');
         $hex = (string) $req->get_param('data');
-        if ($seq < 0 || $seq > 1000000 || !preg_match('/^[0-9a-fA-F]+$/', $hex) || strlen($hex) % 2) {
+        if ($seq < 0 || $seq >= (int) $meta['blocks'] || !preg_match('/^[0-9a-fA-F]+$/', $hex) || strlen($hex) % 2) {
             return new WP_Error('wpbk_bad_chunk', '分块数据无效', ['status' => 400]);
         }
         $bin = pack('H*', $hex);
+        // 长度必须与 init 时报的 size/block 完全对上。短了就是请求在中途被 truncate，
+        // 旧版会照样落盘、照样回 HTTP 200，最后才用整包 sha 报错——问题被拖到最末端。
+        $want = self::chunk_len((int) $meta['size'], (int) $meta['block'], (int) $meta['blocks'], $seq);
+        if ($want > 0 && strlen($bin) !== $want) {
+            return new WP_Error('wpbk_chunk_len',
+                '第 ' . $seq . ' 块长度不对（应为 ' . $want . ' 字节，实收 ' . strlen($bin) . '），多半是主机/WAF 截断了请求',
+                ['status' => 400]);
+        }
         $fs = self::fs();
         if (!$fs || !$fs->put_contents(sprintf('%s/chunk-%06d.bin', $dir, $seq), $bin, defined('FS_CHMOD_FILE') ? FS_CHMOD_FILE : 0644)) {
             return new WP_Error('wpbk_write', '分块写入失败，检查磁盘空间/权限', ['status' => 500]);
@@ -293,7 +304,20 @@ class WPBK_Peer
         if ($seq === 0 || $seq % 50 === 0) {
             WPBK_Util::log('线上克隆：已收 ' . $seq . '/' . (int) $meta['blocks'] . ' 块');
         }
-        return ['ok' => true, 'seq' => $seq, 'got' => strlen($bin)];
+        // 回一个 crc：源站逐块比对，坏块当场重传，不用等整包 sha 才发现
+        return ['ok' => true, 'seq' => $seq, 'got' => strlen($bin), 'crc' => hash('crc32b', $bin)];
+    }
+
+    /** 某一块应有的字节数（末块是余数），用于拒收被截断的分块 */
+    private static function chunk_len($size, $block, $blocks, $seq)
+    {
+        if ($blocks <= 0 || $block <= 0 || $seq < 0 || $seq >= $blocks) {
+            return 0;
+        }
+        if ($seq === $blocks - 1) {
+            return max(0, $size - ($blocks - 1) * $block);
+        }
+        return $block;
     }
 
     public static function r_done($req)
@@ -342,15 +366,22 @@ class WPBK_Peer
         fclose($out);
 
         $sha = hash_file('sha256', $dest);
-        if (!hash_equals(strtolower((string) $meta['sha']), (string) $sha) || $written !== (int) $meta['size']) {
+        $want_size = (int) $meta['size'];
+        $sha_ok = hash_equals(strtolower((string) $meta['sha']), (string) $sha);
+        if (!$sha_ok || $written !== $want_size) {
             @unlink($dest);
-            $fresh = $dir;
             foreach ((glob($dir . '/chunk-*.bin') ?: []) as $f) {
                 @unlink($f);
             }
-            unset($fresh);
             self::write_meta($dir, array_merge($meta, ['created' => time()]));
-            return new WP_Error('wpbk_sha', '整包校验失败（sha256 不一致），已删除坏包，请重推', ['status' => 422]);
+            // 别只说「sha 不一致」：把差多少字节、哪一段对上不上说清楚，否则下次还是瞎猜
+            $diff = $want_size - $written;
+            $msg = '整包校验失败：应为 ' . $want_size . ' 字节 / sha ' . substr((string) $meta['sha'], 0, 12)
+                . '，实收 ' . $written . ' 字节 / sha ' . substr((string) $sha, 0, 12)
+                . ($diff !== 0 ? '（差 ' . $diff . ' 字节）' : '（字节数一致但内容不同）')
+                . '。已删除坏包，请重推';
+            WPBK_Util::log('线上克隆：' . $msg);
+            return new WP_Error('wpbk_sha', $msg, ['status' => 422]);
         }
 
         // 清掉分块目录
@@ -495,7 +526,10 @@ class WPBK_Peer
             return $info;
         }
         $size = (int) filesize($path);
-        $block = max(self::MIN_BLOCK, (int) ($info['block'] ?? self::BLOCK));
+        // 目标站会按自己的 post_max_size 报一个 block，但绝不能超过本插件的上限：
+        // 块越大越容易在 WAF 边界被截断，宁可多发几次请求
+        $block = (int) ($info['block'] ?? self::BLOCK);
+        $block = max(self::MIN_BLOCK, min(self::BLOCK, $block > 0 ? $block : self::BLOCK));
         if ($size > (int) ($info['max_bytes'] ?? 0) && !empty($info['max_bytes'])) {
             return ['error' => '包比目标站允许的上限大（' . WPBK_Util::bytes((int) $info['max_bytes']) . '）'];
         }
@@ -567,10 +601,23 @@ class WPBK_Peer
             // 串行实测只有 250KB/s，并发能到 3 倍以上。
             $batch = self::push_batch($job, $secret, 3);
             if (is_array($batch) && $batch) {
+                $before = (int) $job['seq'];
                 while (isset($batch[$job['seq']])) {
                     $job['sent'] += (int) $batch[$job['seq']];
                     $job['seq']++;
                 }
+                if ((int) $job['seq'] === $before) {
+                    // 下一块始终没通过（crc 不符 / 被主机拦截）：计数重试，否则会原地死循环
+                    $job['retry'] = (int) $job['retry'] + 1;
+                    if ($job['retry'] > self::MAX_RETRY) {
+                        fclose($fh);
+                        return self::push_fail($job, '第 ' . $job['seq'] . ' 块连续 ' . self::MAX_RETRY
+                            . ' 次校验不通过，请检查目标站 WAF / post_max_size 设置');
+                    }
+                    self::save_job($job);
+                    continue;
+                }
+                $job['retry'] = 0;
                 if ($job['seq'] % 25 < 3) {
                     $job['log'][] = '已推 ' . $job['seq'] . '/' . $job['blocks'] . ' 块（' . WPBK_Util::bytes($job['sent']) . '）';
                     $job['log'] = array_slice($job['log'], -8);
@@ -584,15 +631,28 @@ class WPBK_Peer
                 fclose($fh);
                 return self::push_fail($job, '读取第 ' . $job['seq'] . ' 块失败');
             }
+            $crc = hash('crc32b', $bin);
             $r = wp_remote_post(self::endpoint($job['base'], '/push/chunk', $job['style']), [
                 'timeout' => 60,
                 'headers' => ['X-WPBK-Key' => $secret, 'Accept' => 'application/json'],
                 'body' => ['key' => $secret, 'id' => $job['id'], 'seq' => $job['seq'], 'data' => bin2hex($bin)],
             ]);
-            $ok = !is_wp_error($r) && (int) wp_remote_retrieve_response_code($r) === 200;
+            $code = is_wp_error($r) ? 0 : (int) wp_remote_retrieve_response_code($r);
+            $body = is_wp_error($r) ? null : json_decode((string) wp_remote_retrieve_body($r), true);
+            $ok = $code === 200 && is_array($body) && !empty($body['ok']);
+            $why = '';
+            if (!$ok) {
+                $why = is_wp_error($r) ? $r->get_error_message()
+                    : (!is_array($body) ? ('HTTP ' . $code . '，返回不是 JSON')
+                        : (!empty($body['message']) ? (string) $body['message'] : ('HTTP ' . $code)));
+            } elseif (isset($body['crc']) && (string) $body['crc'] !== $crc) {
+                // 旧版目标站不返回 crc：没这个字段就按老规矩只认写入成功，避免和新旧混搭打架
+                // 目标站写进去的字节和我们发的不是一份：内容被截断/改写了，重传这一块
+                $ok = false;
+                $why = '第 ' . $job['seq'] . ' 块内容校验不符（crc 不一致），已重传';
+            }
             if (!$ok) {
                 $job['retry'] = (int) $job['retry'] + 1;
-                $why = is_wp_error($r) ? $r->get_error_message() : ('HTTP ' . wp_remote_retrieve_response_code($r));
                 if ($job['retry'] > self::MAX_RETRY) {
                     fclose($fh);
                     return self::push_fail($job, '第 ' . $job['seq'] . ' 块连续失败：' . $why);
@@ -679,7 +739,7 @@ class WPBK_Peer
                 CURLOPT_SSL_VERIFYHOST => 2,
             ]);
             curl_multi_add_handle($mh, $ch);
-            $hs[$seq] = [$ch, strlen($bin)];
+            $hs[$seq] = [$ch, strlen($bin), hash('crc32b', $bin)];
         }
         fclose($fh);
         if (!$hs) {
@@ -695,7 +755,10 @@ class WPBK_Peer
         $ok = [];
         foreach ($hs as $seq => $h) {
             $code = (int) curl_getinfo($h[0], CURLINFO_HTTP_CODE);
-            if ($code === 200) {
+            $body = json_decode((string) curl_multi_getcontent($h[0]), true);
+            // 只看 HTTP 200 不够：WAF 拦截页也是 200，块会「成功」但内容不对
+            if ($code === 200 && is_array($body) && !empty($body['ok'])
+                && (!isset($body['crc']) || (string) $body['crc'] === $h[2])) {
                 $ok[$seq] = $h[1];
             }
             curl_multi_remove_handle($mh, $h[0]);
