@@ -21,6 +21,8 @@ class WPBK_Dumper
     private $host_re = null;
     /** 克隆档的 WebP 改名表：uploads 相对路径 => 新相对路径（转码失败的项不在表内，引用保持原样） */
     private $ext_map = [];
+    /** 裸文件名索引（_wp_attachment_metadata.sizes[].file 只有文件名，不含目录） */
+    private $ext_base = null;
     /** 回滚快照要连用户表一起存（还原账号状态），备份包则永远不含用户表 */
     private static $keep_users = false;
     /** 快照不做 URL 占位符（回滚必须原样还原） */
@@ -63,6 +65,8 @@ class WPBK_Dumper
         $this->state_path = $state_path;
         $this->out_path = $out_path;
         $this->ext_map = $ext_map;
+        // 裸文件名索引一次建好（几百上千项），避免每条记录每张图重复算
+        $this->ext_base = $ext_map ? WPBK_WebP::basename_index($ext_map) : null;
         self::$keep_users = (bool) $with_users;
         $this->encode = (bool) $encode;
         // 站点地址 → 占位符（三种档都做）
@@ -232,11 +236,9 @@ class WPBK_Dumper
                 $vals = [];
                 foreach ($r as $v) {
                     if (is_string($v) && $v !== '' && $this->encode) {
-                        $v = WPBK_Url::encode($v, $this->needles, $this->host_re);
-                        // 克隆档：图片转成 WebP 后，库里的引用必须同步改名，否则恢复后整站破图
-                        if ($this->ext_map) {
-                            $v = WPBK_WebP::rewrite($v, $this->ext_map);
-                        }
+                        // 域名占位符 + 克隆档图片改名的顺序无关，都下沉到序列化叶子层处理，
+                        // 否则 s:17:"x.jpg" 被替换成更长的 .webp 会让 unserialize 整串失败。
+                        $v = WPBK_Url::encode($v, $this->needles, $this->host_re, $this->ext_map, $this->ext_base);
                     }
                     $vals[] = $this->val($v);
                 }

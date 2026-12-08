@@ -159,36 +159,108 @@ class WPBK_WebP
     }
 
     /**
-     * 文本里的图片引用改名。$map = ['uploads/2026/12/foo.jpg' => 'uploads/2026/12/foo.webp', ...]
+     * 文本里的图片引用改名。$map = ['wp-content/uploads/2026/12/foo.jpg' => '.../foo.webp', ...]
+     *
      * 只替换 map 里明确存在的路径，绝不做全局扩展名替换——转失败的文件必须保持原引用。
-     * 同时处理 JSON 里的 \/ 转义形式、以及 URL 编码过的形式。
+     * 用「正则找候选 + 后缀索引查表」而不是「拿几千个键逐个 str_replace」：
+     *  - 完整 URL、站内路径、uploads 相对路径（2025/01/x.jpg）、裸文件名（sizes[].file）
+     *    四种形态都能命中，靠后缀索引覆盖，一次 O(1)
+     *  - 命中只替换「尾部这段路径」，前缀一律原样保留：
+     *    否则 __WPBK_HOME__/wp-content/uploads/a.jpg 会被整段吞掉，域名占位符丢失，
+     *    恢复时这段地址再也改不回目标站。
+     *  - JSON 的 \/ 转义形态按原样还原为 \/ 形式
      */
-    public static function rewrite($text, array $map)
+    public static function rewrite($text, array $map, $idx = null)
     {
         if ($text === '' || empty($map)) {
             return $text;
         }
-        $pairs = [];
-        foreach ($map as $old => $new) {
-            $pairs[$old] = $new;
+        $pattern = '#[A-Za-z0-9_\-./\\\\%\x{4e00}-\x{9fa5}]+\.(?:jpe?g|png|gif|bmp|tiff?)#iu';
+        if (!preg_match_all($pattern, $text, $m)) {
+            return $text;
         }
-        // 长路径优先，避免 a/foo.jpg 抢在 a/b/foo.jpg 前面
-        uksort($pairs, function ($a, $b) {
-            return strlen($b) - strlen($a);
-        });
-        $out = $text;
-        foreach ($pairs as $old => $new) {
-            $variants = [
-                $old => $new,
-                str_replace('/', '\\/', $old) => str_replace('/', '\\/', $new),
-            ];
-            foreach ($variants as $o => $n) {
-                if (strpos($out, $o) !== false) {
-                    $out = str_replace($o, $n, $out);
+        if ($idx === null) {
+            $idx = self::basename_index($map);
+        }
+        $out = '';
+        $last = 0;
+        foreach ($m[0] as $hit) {
+            $pos = strpos($text, $hit, $last);
+            if ($pos === false) {
+                continue;
+            }
+            $out .= substr($text, $last, $pos - $last);
+            $last = $pos + strlen($hit);
+            $out .= self::resolve_hit($hit, $idx);
+        }
+        $out .= substr($text, $last);
+        return $out;
+    }
+
+    /**
+     * 建「后缀索引」：把每个映射键的各级后缀都收进去，
+     * 这样 2025/01/x.jpg、x.jpg、uploads/2025/01/x.jpg 都能直接查到新值。
+     * 同名文件（不同月份同名）扩展名改法一致，冲突无副作用。
+     */
+    public static function basename_index(array $map)
+    {
+        $idx = [];
+        foreach ($map as $old => $new) {
+            $old = (string) $old;
+            $new = (string) $new;
+            if ($old === '' || $new === '') {
+                continue;
+            }
+            if (!isset($idx[$old])) {
+                $idx[$old] = $new;
+            }
+            $len = strlen($old);
+            for ($i = 0; $i < $len; $i++) {
+                if ($old[$i] !== '/') {
+                    continue;
+                }
+                $suf = substr($old, $i + 1);
+                // 新值与旧值只有扩展名不同，同一偏移切出来的后缀必然对应
+                if ($suf !== '' && !isset($idx[$suf])) {
+                    $idx[$suf] = substr($new, $i + 1);
                 }
             }
         }
-        return $out;
+        return $idx;
+    }
+
+    /** 单个候选串查表：最长命中优先；只替换尾部路径，保留前缀（域名占位符） */
+    private static function resolve_hit($hit, array $idx)
+    {
+        $escaped = strpos($hit, '\\/') !== false;
+        $plain = $escaped ? str_replace('\\/', '/', $hit) : $hit;
+
+        $probe = $plain;
+        $new = null;
+        $guard = 0;
+        while ($guard++ < 32) {
+            if (isset($idx[$probe])) {
+                $new = $idx[$probe];
+                break;
+            }
+            $p = strpos($probe, '/');
+            if ($p === false) {
+                break;
+            }
+            $probe = substr($probe, $p + 1);
+            if ($probe === '') {
+                break;
+            }
+        }
+        if ($new === null) {
+            return $hit;
+        }
+        // 命中的是 $probe 这一段（在 $hit 里处于末尾），前缀原样留下
+        $tail = $escaped ? str_replace('/', '\\/', $probe) : $probe;
+        $keep = strlen($hit) - strlen($tail);
+        $prefix = $keep > 0 ? substr($hit, 0, $keep) : '';
+        $repl = $escaped ? str_replace('/', '\\/', (string) $new) : (string) $new;
+        return $prefix . $repl;
     }
 
     /** 自检：造一张小图转一遍，验证引擎可用 */

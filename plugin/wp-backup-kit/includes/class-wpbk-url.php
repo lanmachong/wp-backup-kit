@@ -76,21 +76,40 @@ class WPBK_Url
         return '~(?<![\w.@/-])(' . preg_quote($host, '~') . '|' . preg_quote($bare, '~') . ')(?![\w.-])~i';
     }
 
-    public static function encode($v, array $needles, $host_re = null)
+    public static function encode($v, array $needles, $host_re = null, array $subs = [], $subs_base = null)
     {
         if (!is_string($v) || $v === '') {
             return $v;
         }
-        if (!self::may_contain($v, $needles, $host_re)) {
+        $hit = self::may_contain($v, $needles, $host_re);
+        // 图片改名表只对「确实提到某个图片路径」的值生效；否则整体跳过，非克隆档零开销
+        $sub = !empty($subs) && self::maybe_sub($v);
+        if (!$hit && !$sub) {
             return $v;
         }
+        // 两个改写都必须在「序列化递归到叶子字符串」之后做：
+        // jpg→webp 会改变长度，直接对 s:17:"a.jpg" 整串替换会把序列化头弄坏，
+        // 恢复后 unserialize 失败 → 附件元数据整个丢失（媒体库缩略图/srcset 挂掉）。
+        $fn = function ($s) use ($needles, $host_re, $hit, $subs, $subs_base, $sub) {
+            if ($hit) {
+                $s = self::replace($s, $needles, self::MARK, $host_re);
+            }
+            if ($sub) {
+                $s = WPBK_WebP::rewrite($s, $subs, $subs_base);
+            }
+            return $s;
+        };
         if (self::is_serial($v)) {
-            return self::map_serialized($v, function ($s) use ($needles, $host_re) {
-                return self::replace($s, $needles, self::MARK, $host_re);
-            }, 'enc');
+            return self::map_serialized($v, $fn, 'enc');
         }
         self::$stat['enc_strings']++;
-        return self::replace($v, $needles, self::MARK, $host_re);
+        return $fn($v);
+    }
+
+    /** 值里是否存在形如 xxx.jpg 的图片引用（便宜的门槛，避免无谓的序列化往返） */
+    private static function maybe_sub($v)
+    {
+        return (bool) preg_match('#[A-Za-z0-9_\-./\\\\]+\.(?:jpe?g|png|gif|bmp|tiff?)#i', $v);
     }
 
     public static function decode($v, $target, array $needles = [])
