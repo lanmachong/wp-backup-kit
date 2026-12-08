@@ -16,11 +16,13 @@ class WPBK_Peer
     const OPT_CONF = 'wpbk_peer';       // 目标站配置：secret / restore / max_bytes / created
     const OPT_PUSH = 'wpbk_push';       // 源站推送任务
     const NS = 'wpbk/v1';
-    // 512KB/块（hex 后约 1MB 文本）。原来 2MB/块 = 4MB 文本，实测在 Hostinger 上会被
+    // 1MB/块（hex 后约 2MB 文本）。原来 2MB/块 = 4MB 文本，实测在 Hostinger 上会被
     // WAF / post_max_size 在边界上截断：块照样落盘、HTTP 200，但内容少一截，最后整包 sha 才报错。
-    // 块小一点 + 每块带 crc，坏块当场重传，不会推完 100 多 MB 才发现。
-    const BLOCK = 524288;               // 默认 512KB/块（hex 后约 1MB 文本）
+    // 512KB 块实测只有 0.9 块/秒（2.9GB 要跑两小时），1MB + 6 路并发是速度和安全的分界点；
+    // 每块带 crc，真被截断也是当场重传，不会推完才发现。
+    const BLOCK = 1048576;              // 默认 1MB/块（hex 后约 2MB 文本）
     const MIN_BLOCK = 262144;           // 256KB 下限
+    const BATCH = 6;                    // 并发上传块数
     const MAX_RETRY = 3;
 
     public static function init()
@@ -597,9 +599,9 @@ class WPBK_Peer
             if (microtime(true) - $start > $budget) {
                 break;
             }
-            // 先试 3 块并发（curl_multi）：单块往返里握手占了大部分时间，
-            // 串行实测只有 250KB/s，并发能到 3 倍以上。
-            $batch = self::push_batch($job, $secret, 3);
+            // 并发推（curl_multi）：单块往返里握手占了大部分时间，
+            // 串行实测只有 250KB/s；6 路并发在 Hostinger 上能跑满，再高容易被 WAF 限流。
+            $batch = self::push_batch($job, $secret, self::BATCH);
             if (is_array($batch) && $batch) {
                 $before = (int) $job['seq'];
                 while (isset($batch[$job['seq']])) {
