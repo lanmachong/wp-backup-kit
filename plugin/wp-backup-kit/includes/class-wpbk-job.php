@@ -445,12 +445,20 @@ class WPBK_Job
             ];
         }
         $verify = self::verify_refs($job, $entries);
+        $meta = self::check_meta_values($job);
         $notes = self::notes($job);
         if (is_array($verify)) {
             $notes[] = $verify['missing_count'] === 0
                 ? '引用自检通过：采集到的 ' . $verify['expected'] . ' 个页面引用文件全部在包内。'
                 : '引用自检：' . $verify['missing_count'] . ' 个页面引用文件未能进包（例：'
                     . implode('、', array_slice($verify['missing'], 0, 3)) . '），恢复后这些地址会 404。';
+        }
+        if ($meta['bad'] > 0) {
+            $notes[] = '⚠ 附件元数据自检：' . $meta['bad'] . ' 条改写后无法反序列化（例：'
+                . implode(' | ', array_slice($meta['samples'], 0, 2)) . '），恢复后这些附件会丢缩略图。';
+            WPBK_Util::log('附件元数据自检失败 ' . $meta['bad'] . ' 条');
+        } elseif ($meta['ok'] > 0) {
+            $notes[] = '附件元数据自检通过：' . $meta['ok'] . ' 条改写后仍可正常反序列化。';
         }
         $manifest = [
             'format' => 'wpbk-zip',
@@ -473,6 +481,7 @@ class WPBK_Job
             'harvest' => $job['stats']['harvest'] ?? null,
             'webp' => $job['stats']['webp'] ?? null,
             'verify' => $verify,
+            'meta_check' => $meta,
             'scope' => [
                 'include_trash' => !empty($job['trash']),
                 'include_backups' => !empty($job['backups']),
@@ -559,6 +568,51 @@ class WPBK_Job
         ];
         if ($missing) {
             WPBK_Util::log('引用自检：' . count($missing) . ' 个引用文件未进包，例：' . implode('、', array_slice($missing, 0, 3)));
+        }
+        return $out;
+    }
+
+    /**
+     * 附件元数据自检：拿库里真实的 _wp_attachment_metadata，按打包时同一套改写跑一遍，
+     * 再 unserialize 一次。1.0.2 那个「jpg→webp 改了长度却没改 s:N 前缀」的坑，
+     * 页面上的大图照样能显示（走 _wp_attached_file），只有这项检查能提前发现。
+     */
+    private static function check_meta_values(array $job)
+    {
+        global $wpdb;
+        $out = ['ok' => 0, 'bad' => 0, 'samples' => []];
+        if (empty($job['webp_map']) || !is_file((string) $job['webp_map'])) {
+            return $out; // 没有改名表就没有改写，不存在这类损坏
+        }
+        $pairs = self::load_pairs($job);
+        if (!$pairs) {
+            return $out;
+        }
+        $idx = WPBK_WebP::basename_index($pairs);
+        $needles = WPBK_Url::needles();
+        $host_re = WPBK_Url::host_regex();
+        $rows = $wpdb->get_col($wpdb->prepare(
+            "SELECT meta_value FROM {$wpdb->postmeta} WHERE meta_key = %s LIMIT 3000",
+            '_wp_attachment_metadata'
+        ));
+        foreach ((array) $rows as $raw) {
+            $raw = (string) $raw;
+            if ($raw === '') {
+                continue;
+            }
+            // 原本就反序列化不了的（历史坏数据）不计入我们的账
+            if (@unserialize($raw, ['allowed_classes' => false]) === false && trim($raw) !== 'b:0;') {
+                continue;
+            }
+            $new = WPBK_Url::encode($raw, $needles, $host_re, $pairs, $idx);
+            if (@unserialize($new, ['allowed_classes' => false]) !== false) {
+                $out['ok']++;
+            } else {
+                $out['bad']++;
+                if (count($out['samples']) < 3) {
+                    $out['samples'][] = substr($raw, 0, 90);
+                }
+            }
         }
         return $out;
     }

@@ -388,6 +388,7 @@ class WPBK_API
                 'missing' => (int) ($v['missing_count'] ?? 0),
                 'missing_refs' => (array) ($v['missing'] ?? []),
                 'webp' => is_array($m['webp'] ?? null) ? $m['webp'] : null,
+                'meta_check' => is_array($m['meta_check'] ?? null) ? $m['meta_check'] : null,
             ],
             'profile' => (string) ($m['profile'] ?? ''),
             'counts' => (array) ($m['counts'] ?? []),
