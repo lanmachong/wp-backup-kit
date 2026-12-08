@@ -642,7 +642,8 @@ class WPBK_API
 
         if (($j['phase'] ?? '') === 'build') {
             $st = WPBK_Job::step(12.0);
-            if (isset($st['error'])) {
+            // status() 恒带 error 字段（没出错时是空串），必须判内容不能只判 isset
+            if (!empty($st['error'])) {
                 self::fail($st['error']);
             }
             if (($st['phase'] ?? '') === 'done') {
@@ -664,9 +665,11 @@ class WPBK_API
             $pct = (int) round(((int) ($st['progress'] ?? 0)) * 0.6);
             self::ok([
                 'done' => false,
-                'phase' => 'build',
+                'phase' => (string) ($j['phase'] ?? 'build'),
                 'progress' => min(60, $pct),
-                'note' => '源站打包（' . (int) ($st['progress'] ?? 0) . '%）',
+                'note' => ($j['phase'] ?? '') === 'push'
+                    ? '打包完成，开始推送'
+                    : '源站打包（' . (int) ($st['progress'] ?? 0) . '%）',
                 'sent_bytes' => 0,
                 'total_bytes' => (int) ($st['est_bytes'] ?? 0),
                 'chunks' => 0,

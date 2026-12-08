@@ -21,7 +21,8 @@
         return $.post(W.ajax, $.extend({ action: action, nonce: W.nonce }, data || {}))
             .then(function (r) {
                 if (!r || !r.success) {
-                    throw new Error((r && r.data && r.data.message) || '请求失败，请稍后重试');
+                    throw new Error((r && r.data && r.data.message)
+                        || '服务端返回失败但未给出原因，请看面板「运行日志」');
                 }
                 return r.data;
             });
