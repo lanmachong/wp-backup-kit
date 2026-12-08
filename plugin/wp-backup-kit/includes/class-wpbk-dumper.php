@@ -82,6 +82,11 @@ class WPBK_Dumper
 
     public static function option_allowed($name, $profile)
     {
+        // 本插件自己的运行时状态一律不进包：任务断点、锁、恢复状态里存的是服务器绝对路径；
+        // wpbk_peer_conf 存的是配对密钥（进包等于把目标站钥匙送人）；历史里也全是本机路径。
+        if (strpos($name, 'wpbk_') === 0) {
+            return false;
+        }
         if ($profile === 'full') {
             return true;
         }
@@ -206,7 +211,7 @@ class WPBK_Dumper
                 if ($skip_rev && $type_idx !== false && $type_idx !== null && isset($r[$type_idx]) && $r[$type_idx] === 'revision') {
                     continue;
                 }
-                if ($table === $this->wpdb->options && $this->profile !== 'full') {
+                if ($table === $this->wpdb->options) {
                     $opt = (string) $r[1];
                     if (!self::option_allowed($opt, $this->profile)) {
                         continue;
