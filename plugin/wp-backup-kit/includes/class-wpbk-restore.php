@@ -228,7 +228,9 @@ class WPBK_Restore
         ];
         // 保留本站管理员：导库前把当前用户表与登录态快照到文件（导库会整表替换 wp_users，
         // 不留快照的话本站账号密码会跟着包里的库走，当前登录会话也会失效）
-        if (!empty($opts['db']) && empty($opts['replace_admin'])) {
+        // 新包（manifest 带 users=false，三档都不打包用户表）导库根本不碰 wp_users，
+        // 不需要快照，也不进 users 阶段 —— 恢复完还是本站原来的账号与登录态。
+        if (!empty($opts['db']) && empty($opts['replace_admin']) && !array_key_exists('users', $m)) {
             global $wpdb;
             $users = $wpdb->get_results(
                 "SELECT ID,user_login,user_pass,user_nicename,user_email,user_url,user_registered,user_activation_key,user_status,display_name FROM {$wpdb->users}",
@@ -647,9 +649,14 @@ class WPBK_Restore
         while (true) {
             $batch = self::take_statements($buffer);
             foreach ($batch as $sql) {
-                // 新包打包时把 home/siteurl 换成了占位符：导库时直接落成本站地址，源头不跳站
-                if (strpos($sql, '__WPBK_HOME__') !== false) {
-                    $sql = str_replace('__WPBK_HOME__', (string) $s['home'], $sql);
+                // 占位符 → 当前站地址。必须逐值替换（序列化长度前缀要重算），
+                // 整条 SQL 做 str_replace 会把 s:N 的长度改坏、整条 option 报废。
+                if (strpos($sql, WPBK_Url::MARK) !== false) {
+                    $n = 0;
+                    $sql = WPBK_Url::rewrite_insert($sql, (string) $s['home'], $n);
+                    if ($n > 0) {
+                        $s['url_repl'] = (int) ($s['url_repl'] ?? 0) + $n;
+                    }
                 }
                 $wpdb->query($sql);
                 $err = (string) $wpdb->last_error;
@@ -687,8 +694,12 @@ class WPBK_Restore
         if ($done && trim($s['sql_buf']) !== '') {
             $sql = self::clean_sql($s['sql_buf']);
             if ($sql !== '') {
-                if (strpos($sql, '__WPBK_HOME__') !== false) {
-                    $sql = str_replace('__WPBK_HOME__', (string) $s['home'], $sql);
+                if (strpos($sql, WPBK_Url::MARK) !== false) {
+                    $n = 0;
+                    $sql = WPBK_Url::rewrite_insert($sql, (string) $s['home'], $n);
+                    if ($n > 0) {
+                        $s['url_repl'] = (int) ($s['url_repl'] ?? 0) + $n;
+                    }
                 }
                 $wpdb->query($sql);
                 $s['db_stmts']++;
@@ -701,6 +712,8 @@ class WPBK_Restore
             // reset_db 阶段内部有保护：包里没有表清单时绝不 DROP
             $s['phase'] = !empty($s['opts']['reset']) ? self::after_db_phase($s, true) : self::after_db_phase($s);
             $s = self::users_after_db($s);
+            // 包内不含用户表，文章作者会指向本站不存在的用户 ID：统一挂到当前管理员
+            $s = self::map_authors($s);
         }
         return $s;
     }
@@ -754,6 +767,38 @@ class WPBK_Restore
             if ($uid) {
                 $s['reauth_user'] = $uid;
             }
+        }
+        return $s;
+    }
+
+    /**
+     * 作者归属映射：包内不含用户表，文章的 post_author 可能是本站不存在的 ID。
+     * 统一挂到当前操作者（没有则本站第一个管理员），否则后台文章作者栏是空的。
+     */
+    private static function map_authors(array $s)
+    {
+        global $wpdb;
+        if (empty($s['opts']['db'])) {
+            return $s;
+        }
+        $uid = (int) ($s['actor_id'] ?? 0);
+        if ($uid <= 0 || !$wpdb->get_var($wpdb->prepare("SELECT ID FROM {$wpdb->users} WHERE ID = %d", $uid))) {
+            $uid = (int) $wpdb->get_var(
+                "SELECT u.ID FROM {$wpdb->users} u INNER JOIN {$wpdb->usermeta} m ON m.user_id = u.ID"
+                . " WHERE m.meta_key = '{$wpdb->prefix}capabilities' AND m.meta_value LIKE '%administrator%'"
+                . " ORDER BY u.ID ASC LIMIT 1"
+            );
+        }
+        if ($uid <= 0) {
+            return $s;
+        }
+        $n = (int) $wpdb->query(
+            "UPDATE {$wpdb->posts} p LEFT JOIN {$wpdb->users} u ON u.ID = p.post_author"
+            . " SET p.post_author = {$uid} WHERE p.post_author > 0 AND u.ID IS NULL"
+        );
+        if ($n > 0) {
+            $s['authors_mapped'] = (int) ($s['authors_mapped'] ?? 0) + $n;
+            WPBK_Util::log('恢复：' . $n . ' 篇文章的作者已归到当前管理员（用户 ' . $uid . '）');
         }
         return $s;
     }

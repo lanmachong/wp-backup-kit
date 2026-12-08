@@ -17,6 +17,8 @@ class WPBK_Dumper
     private $start = 0.0;
     private $budget = 15.0;
     private $columns = [];
+    private $needles = [];
+    private $host_re = null;
 
     /** 精简/克隆模式整表丢弃的：纯索引、缓存、队列（都能重扫重建） */
     /** 注意：trrocket_translations 是真翻译内容，wc_webhooks 是配置，两者都不能丢 */
@@ -54,11 +56,19 @@ class WPBK_Dumper
         $this->profile = $profile;
         $this->state_path = $state_path;
         $this->out_path = $out_path;
+        // 站点地址 → 占位符（三种档都做）
+        $this->needles = WPBK_Url::needles();
+        $this->host_re = WPBK_Url::host_regex();
     }
 
     public static function table_allowed($name, $profile)
     {
         $short = preg_replace('/^' . preg_quote($GLOBALS['wpdb']->prefix, '/') . '/', '', $name);
+        // 用户表任何档都不打包：包里不该出现账号、密码哈希、会话令牌。
+        // 恢复端也不导入用户表 → 恢复完还是本站原来的管理员，不用重新登录。
+        if (in_array($short, ['users', 'usermeta'], true)) {
+            return false;
+        }
         if ($profile === 'full') {
             return true;
         }
@@ -202,12 +212,14 @@ class WPBK_Dumper
                         continue;
                     }
                 }
-                // 打包就把本站地址剔除成占位符：恢复方换成本站地址，从源头消灭「跳回源站」
-                if ($table === $this->wpdb->options && isset($r[1], $r[2]) && in_array((string) $r[1], ['home', 'siteurl'], true)) {
-                    $r[2] = '__WPBK_HOME__';
-                }
+                // 全库文本值统一编码：本站地址 → __WPBK_HOME__（含序列化递归、JSON 转义形态）
+                // home/siteurl 不需要特殊处理，它们本身就是本站地址，编码后自然变成占位符，
+                // 且子目录安装（site.com/wp）会保留成 __WPBK_HOME__/wp。
                 $vals = [];
                 foreach ($r as $v) {
+                    if (is_string($v) && $v !== '') {
+                        $v = WPBK_Url::encode($v, $this->needles, $this->host_re);
+                    }
                     $vals[] = $this->val($v);
                 }
                 $line = '(' . implode(',', $vals) . ')';

@@ -12,7 +12,7 @@ class WPBK_Admin
     {
         add_action('admin_menu', [__CLASS__, 'menu']);
         add_action('admin_enqueue_scripts', [__CLASS__, 'assets']);
-        foreach (['wpbk_scan', 'wpbk_measure_start', 'wpbk_measure_step', 'wpbk_harvest_clear', 'wpbk_start', 'wpbk_step', 'wpbk_status', 'wpbk_abort', 'wpbk_prune', 'wpbk_verify', 'wpbk_restore_start', 'wpbk_restore_step', 'wpbk_restore_status', 'wpbk_restore_abort', 'wpbk_rollback', 'wpbk_rollback_drop', 'wpbk_up_init', 'wpbk_up_chunk', 'wpbk_up_done', 'wpbk_peer_info', 'wpbk_peer_secret', 'wpbk_peer_restore', 'wpbk_peer_test', 'wpbk_push_start', 'wpbk_push_step', 'wpbk_push_status', 'wpbk_push_abort'] as $a) {
+        foreach (['wpbk_scan', 'wpbk_measure_start', 'wpbk_measure_step', 'wpbk_harvest_clear', 'wpbk_start', 'wpbk_step', 'wpbk_status', 'wpbk_abort', 'wpbk_prune', 'wpbk_verify', 'wpbk_restore_start', 'wpbk_restore_step', 'wpbk_restore_status', 'wpbk_restore_abort', 'wpbk_rollback', 'wpbk_rollback_drop', 'wpbk_up_init', 'wpbk_up_chunk', 'wpbk_up_done', 'wpbk_peer_info', 'wpbk_peer_secret', 'wpbk_peer_restore', 'wpbk_peer_test', 'wpbk_push_start', 'wpbk_push_step', 'wpbk_push_status', 'wpbk_push_abort', 'wpbk_selftest'] as $a) {
             add_action('wp_ajax_' . $a, [__CLASS__, 'ajax_' . str_replace('wpbk_', '', $a)]);
         }
         add_action('admin_post_wpbk_download', [__CLASS__, 'download']);
@@ -101,6 +101,9 @@ class WPBK_Admin
                     <h2>1. 站点体检</h2>
                     <p>先算清楚各类文件占多少，再决定砍哪。下面的目录表就是备份范围，勾选即生效。</p>
                     <button class="button" id="wpbk-scan">开始扫描</button>
+                    <button class="button" id="wpbk-selftest">网址替换自检</button>
+                    <p class="wpbk-hint">自检用假域名跑一遍编码/解码：序列化、JSON 转义、INSERT 改写、子目录、邮箱不误伤。全绿才说明换域名不会把数据改坏。</p>
+                    <div id="wpbk-selftest-result" class="wpbk-result"></div>
                     <div id="wpbk-scan-result" class="wpbk-result"></div>
                 </div>
 
@@ -899,6 +902,23 @@ class WPBK_Admin
             'fixed' => $fixed,
             'dropped_sizes' => $dropped,
             'message' => "检查 {$ids} 个附件，修正 {$fixed} 个，删除 {$dropped} 条失效尺寸记录。",
+        ]);
+    }
+
+    public static function ajax_selftest()
+    {
+        self::guard();
+        $cases = WPBK_Url::selftest();
+        $fail = 0;
+        foreach ($cases as $c) {
+            if (empty($c['ok'])) {
+                $fail++;
+            }
+        }
+        wp_send_json_success([
+            'cases' => $cases,
+            'fail' => $fail,
+            'pass' => count($cases) - $fail,
         ]);
     }
 

@@ -174,6 +174,27 @@
 
   $('#wpbk-scan').on('click', scan);
 
+  // 网址替换自检：用假域名验证编解码，不碰真实数据
+  $('#wpbk-selftest').on('click', function () {
+    const $btn = $(this).prop('disabled', true).text('自检中…');
+    const $box = $('#wpbk-selftest-result').html('<p class="wpbk-hint">正在跑用例…</p>');
+    post('wpbk_selftest', {})
+      .done(function (res) {
+        if (!res.success) { $box.html('<p class="wpbk-err">' + ((res.data && res.data.message) || '自检失败') + '</p>'); return; }
+        const d = res.data;
+        let html = '<p class="' + (d.fail ? 'wpbk-err' : '') + '">' +
+          (d.fail ? '有 ' + d.fail + ' 项没通过，换域名会出问题，先别打包。' : '全部 ' + d.pass + ' 项通过，编解码可信。') + '</p>' +
+          '<table class="wpbk-table"><tbody>';
+        (d.cases || []).forEach(function (c) {
+          html += '<tr><td>' + (c.ok ? '✅' : '❌') + '</td><td>' + c.case + '</td><td><code>' +
+            String(c.detail || '').replace(/</g, '&lt;') + '</code></td></tr>';
+        });
+        $box.html(html + '</tbody></table>');
+      })
+      .fail(function () { $box.html('<p class="wpbk-err">请求失败，可能被安全插件拦截</p>'); })
+      .always(function () { $btn.prop('disabled', false).text('网址替换自检'); });
+  });
+
   // 目录表是动态渲染的，事件全部委托到 document
   $(document).on('click', '#wpbk-pick-default', function () {
     setPicks(function (k, v) { return v && v.count > 0; });

@@ -191,6 +191,8 @@ class WPBK_Job
     private static function process_files(array $job, $budget)
     {
         $arch = (new WPBK_Archiver($job['archive']))->open();
+        $needles = WPBK_Url::needles();
+        $host_re = WPBK_Url::host_regex();
         $fh = fopen($job['list_file'], 'rb');
         if (!$fh) {
             throw new RuntimeException('待打包清单丢失');
@@ -206,6 +208,19 @@ class WPBK_Job
             $abs = WPBK_Util::abs($e['r']);
             if (!is_file($abs)) {
                 WPBK_Util::log('跳过丢失文件：' . $e['r']);
+            } elseif (self::is_text_asset($e['r'])) {
+                // 前端资源里的绝对地址也要换成占位符：uploads 里的 Elementor css、
+                // 主题生成的 json、svg 内的 xlink:href，漏一处就是一条指向源站的死链。
+                // 只替换数据类文本；.php 一律不动（主题模板里的输出不会被恢复端替换回来）。
+                $raw = @file_get_contents($abs);
+                $enc = $raw === false ? false : WPBK_Url::encode($raw, $needles, $host_re);
+                if ($enc === false || $enc === $raw) {
+                    $arch->add_file($e['r'], $abs);
+                } else {
+                    $arch->add_string($e['r'], $enc, (int) filesize($abs));
+                    $job['url_files'] = (int) ($job['url_files'] ?? 0) + 1;
+                }
+                $job['done_bytes'] += (int) $e['s'];
             } else {
                 $arch->add_file($e['r'], $abs);
                 $job['done_bytes'] += (int) $e['s'];
@@ -226,6 +241,19 @@ class WPBK_Job
         // 每步都把已写字节记下来，方便 UI 显示真实进度
         $job['archive_bytes'] = $arch->size();
         return $job;
+    }
+
+    /** 需要做 URL 占位符替换的前端文本资源（.php 永不替换：运行时不会走恢复端还原） */
+    private static function is_text_asset($rel)
+    {
+        static $max = 4194304; // 4MB：再大就不进内存，直接流式塞进包
+        $ext = strtolower(pathinfo($rel, PATHINFO_EXTENSION));
+        if (!in_array($ext, ['css', 'json', 'html', 'htm', 'js', 'xml', 'svg', 'txt'], true)) {
+            return false;
+        }
+        $abs = WPBK_Util::abs($rel);
+        $size = @filesize($abs);
+        return $size !== false && $size > 0 && $size <= $max;
     }
 
     private static function finalize(array $job)
@@ -261,6 +289,9 @@ class WPBK_Job
             'version' => WPBK_VERSION,
             'profile' => $job['profile'],
             'created' => date('c'),
+            // 三档备份都不打包用户表：恢复端据此跳过账号写回，恢复完仍是本站原管理员
+            'users' => false,
+            'placeholder' => WPBK_Url::MARK,
             'site' => [
                 'url' => home_url(),
                 'name' => wp_specialchars_decode(get_bloginfo('name'), ENT_QUOTES),
